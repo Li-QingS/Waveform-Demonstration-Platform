@@ -104,7 +104,7 @@ def test_ofdm_navigation_stops_backend_and_keeps_parameters_and_curves(platform)
     page.update_timer.start(60_000)
 
     platform.show_home()
-    assert backend.calls == ["stop", ("wait", 1.5)]
+    assert backend.calls == ["stop", ("wait", page.STOP_WAIT_SECONDS)]
     assert page.tb is None
     assert not page.update_timer.isActive()
     assert page.btn_start.isEnabled() and not page.btn_stop.isEnabled()

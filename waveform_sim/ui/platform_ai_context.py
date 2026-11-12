@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 from PyQt5.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QLabel, QLineEdit, QPushButton,
+    QCheckBox, QComboBox, QDoubleSpinBox, QPushButton,
     QSpinBox, QTabWidget,
 )
 import pyqtgraph as pg
@@ -63,6 +63,10 @@ _REFERENCE_TERMS = (
     "zero", "上界", "参考", "理论", "基线", "零误码",
 )
 
+# These page-owned items describe the configured channel before any experiment.
+# Keep their values available to the assistant without presenting them as samples.
+_PAGE_REFERENCE_SERIES = {"simulation.ofdm": {"channel_scatter"}}
+
 
 def _item_name(item, fallback: str) -> str:
     try:
@@ -78,7 +82,8 @@ def _series_kind(name: str, attr_name: str) -> str:
     return "reference" if confidence_interval or any(term in source for term in _REFERENCE_TERMS) else "measured"
 
 
-def _series(item, name: str, attr_name: str = ""):
+def _series(item, name: str, attr_name: str = "", *, kind: str | None = None):
+    kind = kind or _series_kind(name, attr_name)
     x = y = None
     try:
         original = item.getOriginalDataset()
@@ -101,13 +106,13 @@ def _series(item, name: str, attr_name: str = ""):
     valid = np.isfinite(x) & np.isfinite(y)
     finite_x, finite_y = x[valid], y[valid]
     if finite_y.size == 0:
-        return {"name": name, "attr_name": attr_name, "kind": _series_kind(name, attr_name),
+        return {"name": name, "attr_name": attr_name, "kind": kind,
                 "visible": bool(item.isVisible()), "points_total": int(count), "finite_points": 0, "samples": []}
     indices = np.linspace(0, finite_y.size - 1, min(40, finite_y.size), dtype=int)
     return {
         "name": name,
         "attr_name": attr_name,
-        "kind": _series_kind(name, attr_name),
+        "kind": kind,
         "visible": bool(item.isVisible()),
         "points_total": int(count),
         "finite_points": int(finite_y.size),
@@ -126,15 +131,7 @@ def _axis(plot, side):
 
 def _nested_item_names(page):
     """Name page-owned plot items without walking back into Qt ownership trees."""
-    names = {}
-    for attr_name, value in vars(page).items():
-        if isinstance(value, (pg.PlotDataItem, pg.ScatterPlotItem, pg.ImageItem)):
-            names[id(value)] = attr_name
-        elif isinstance(value, dict):
-            for key, item in value.items():
-                if isinstance(item, (pg.PlotDataItem, pg.ScatterPlotItem, pg.ImageItem)):
-                    names[id(item)] = f"{attr_name}.{key}"
-    return names
+    return {id(item): attr_name for attr_name, item in _owned_items(page)}
 
 
 def _owned_items(page):
@@ -175,7 +172,7 @@ def _image_summary(item, attr_name: str):
             "peak_position": peak, "peak_value": float(values[tuple(peak)]), "samples": samples[:40]}
 
 
-def _generic_charts(page):
+def _generic_charts(page, page_id=""):
     charts = []
     item_names = _nested_item_names(page)
     seen_images = set()
@@ -190,7 +187,8 @@ def _generic_charts(page):
         series = []
         for index, item in enumerate(plot.listDataItems()):
             attr_name = item_names.get(id(item), "")
-            summary = _series(item, _item_name(item, attr_name or f"series-{index + 1}"), attr_name)
+            kind = "reference" if attr_name in _PAGE_REFERENCE_SERIES.get(page_id, ()) else None
+            summary = _series(item, _item_name(item, attr_name or f"series-{index + 1}"), attr_name, kind=kind)
             if summary is not None:
                 series.append(summary)
         ctrl = plot.getPlotItem().ctrl
@@ -281,7 +279,20 @@ def _has_live_snapshot(page) -> bool:
 def _has_scan_result(snapshot) -> bool:
     if not isinstance(snapshot, dict):
         return False
-    return any(bool(snapshot.get(axis, {}).get("OFDM", {}).get("x")) for axis in ("cfo", "doppler"))
+    for axis in ("cfo", "doppler"):
+        family = snapshot.get(axis)
+        if not isinstance(family, dict):
+            continue
+        result = family.get("OFDM")
+        if not isinstance(result, dict):
+            continue
+        try:
+            coordinates = np.asarray(result.get("x"), dtype=float)
+        except (TypeError, ValueError):
+            continue
+        if np.any(np.isfinite(coordinates)):
+            return True
+    return False
 
 
 def _result_configs(page, subview):
@@ -472,7 +483,7 @@ def build_platform_context(window) -> dict:
             charts = []
     log_text = _log_snapshot(page)
     if not charts:
-        charts = _generic_charts(page)
+        charts = _generic_charts(page, page_id)
     cached_results = _cached_results(page)
     result_config, result_configs = _result_configs(page, subview)
     running = _running_state(page)
@@ -483,8 +494,13 @@ def build_platform_context(window) -> dict:
                 "displayed_metrics": _status_metrics(page), "displayed_summary": _displayed_summary(page),
                 "cached_results": cached_results, "result_config": result_config,
                 "result_configs": result_configs}
+    has_chart_data = bool(any(chart.get("available") for chart in charts))
+    if workspace_name == "simulation":
+        # Reference diagrams remain in the snapshot for guidance. Result analysis
+        # requires measurement evidence; cached counts also retain zero-error runs.
+        has_chart_data = has_chart_data and has_results
     chart_context = {"source": "current_page_charts", "selected_tab": subview,
-                     "has_data": bool(any(chart.get("available") for chart in charts)),
+                     "has_data": has_chart_data,
                      "charts": charts[:30],
                      "scope": "当前页面已显示图表；空图和历史记录不自动混入。"}
     return {"context_id": context_id, "source_description": f"{title}{(' / ' + subview) if subview else ''}",

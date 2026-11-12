@@ -343,6 +343,53 @@ def test_late_prior_page_answer_is_labeled_and_excluded_from_new_history(monkeyp
     ]
 
 
+def test_visible_reply_releases_request_slot_before_late_completion(monkeypatch):
+    from waveform_sim.ui.fdidm_ai_analysis import FDIDMAIAnalysisWorker
+
+    first_cleanup = threading.Event()
+    second_release = threading.Event()
+    second_started = threading.Event()
+    threads = []
+
+    def staged_worker(worker):
+        # Model the interval after the backend returned but before the worker's
+        # final completion signal. No remote call remains active for "first".
+        if worker.message == "first":
+            worker.succeeded.emit("first reply")
+            first_cleanup.wait(3)
+        else:
+            second_started.set()
+            second_release.wait(3)
+            worker.succeeded.emit("second reply")
+        worker.completed.emit()
+
+    monkeypatch.setattr(FDIDMAIAnalysisWorker, "run", staged_worker)
+    dialog = _dialog()
+    try:
+        dialog.send_message("first")
+        threads.append(dialog._worker_thread)
+        assert _wait_until(lambda: "first reply" in _visible_text(dialog))
+        assert not dialog._analysis_active
+        dialog.send_message("second")
+        threads.append(dialog._worker_thread)
+        assert second_started.wait(1)
+        current_token = dialog._worker_token
+        first_cleanup.set()
+        threads[0].join(timeout=1)
+        _process_events()
+        assert dialog._analysis_active and dialog._worker_token == current_token
+        second_release.set()
+        assert _wait_until(lambda: "second reply" in _visible_text(dialog))
+        assert not dialog._analysis_active
+    finally:
+        first_cleanup.set()
+        second_release.set()
+        for thread in threads:
+            if thread is not None:
+                thread.join(timeout=1)
+                assert not thread.is_alive()
+
+
 def test_shortcut_adds_exact_user_message_and_sends_common_request(monkeypatch):
     """Shortcut clicks must use the same message pipeline as typed chat."""
     calls = _install_chat(monkeypatch)
@@ -777,6 +824,69 @@ def test_network_error_and_cancel_are_preserved_in_conversation(monkeypatch, req
     dialog.message_input.setPlainText("fail me")
     dialog.send_message()
     assert _wait_until(lambda: "network failed" in _visible_text(dialog))
+
+
+def test_cancelled_request_keeps_one_inflight_worker_until_it_exits(monkeypatch):
+    from waveform_sim.service import ai_log_analyzer
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def blocked_chat(message, *_args, **_kwargs):
+        calls.append(message)
+        started.set()
+        assert release.wait(2)
+        return "stale answer"
+
+    monkeypatch.setattr(ai_log_analyzer, "chat_with_assistant", blocked_chat)
+    dialog = _dialog()
+    thread = None
+    try:
+        dialog.send_message("first")
+        assert started.wait(1)
+        thread = dialog._worker_thread
+        dialog.suspend_analysis()
+        dialog.show()
+        dialog.message_input.setPlainText("retry draft")
+        dialog.send_message()
+        assert calls == ["first"]
+        assert dialog.message_input.toPlainText() == "retry draft"
+        assert "稍后" in dialog.status_label.text()
+        release.set()
+        thread.join(timeout=1)
+        assert _wait_until(lambda: dialog._worker is None)
+        dialog.send_message()
+        assert _wait_until(lambda: calls == ["first", "retry draft"] and not dialog._analysis_active)
+    finally:
+        release.set()
+        if thread is not None:
+            thread.join(timeout=1)
+        dialog.close()
+
+
+def test_cancelled_worker_does_not_start_a_backend_request(monkeypatch):
+    from waveform_sim.ui.fdidm_ai_analysis import FDIDMAIAnalysisWorker
+
+    calls = _install_chat(monkeypatch)
+    worker = FDIDMAIAnalysisWorker("question", CONFIG, log_text="", chart_context={},
+                                 platform_context={}, history=(), intent="chat")
+    worker.cancel()
+    worker.run()
+    assert calls == []
+
+
+def test_chat_thread_start_failure_restores_request_controls(monkeypatch):
+    def fail_start(_thread):
+        raise RuntimeError("cannot start request thread")
+
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    dialog = _dialog()
+    dialog.send_message("question")
+    assert dialog._analysis_active is False
+    assert dialog._worker is None and dialog._worker_thread is None
+    assert dialog.btn_send.isEnabled()
+    assert "cannot start request thread" in _visible_text(dialog)
 
 
 def test_escape_and_deleted_dialog_suppress_late_chat_result(monkeypatch, request):

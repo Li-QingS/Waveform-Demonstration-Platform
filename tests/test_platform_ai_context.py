@@ -1,5 +1,8 @@
 import json
 import os
+import threading
+import time
+from dataclasses import asdict
 
 import pytest
 import numpy as np
@@ -10,12 +13,34 @@ pytest.importorskip("PyQt5")
 pytest.importorskip("pyqtgraph")
 
 from PyQt5.QtWidgets import QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QLabel, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget
+from PyQt5.QtTest import QTest
+from PyQt5.QtCore import QEvent
 import pyqtgraph as pg
 
 
 @pytest.fixture(scope="module")
 def app():
     return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(autouse=True)
+def _dispose_context_windows(app):
+    """Delete each test's native Qt tree before the next assistant is shown."""
+    from waveform_sim.ui.main_window import MainWindow
+
+    existing = {widget for widget in app.topLevelWidgets() if isinstance(widget, MainWindow)}
+    yield
+    created = [widget for widget in app.topLevelWidgets()
+               if isinstance(widget, MainWindow) and widget not in existing]
+    for window in created:
+        assert window.close()
+        window.deleteLater()
+    # close() hides a window. Flush deletion while its Python wrappers are still
+    # retained here, rather than letting cyclic GC destroy Qt trees during show().
+    QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    app.processEvents()
+    assert not any(isinstance(widget, MainWindow) and widget not in existing
+                   for widget in app.topLevelWidgets())
 
 
 def _page(title="Test page"):
@@ -47,6 +72,7 @@ def _page(title="Test page"):
 
 def _install_active_page(window, mode, index, page):
     workspace = window.workspaces[mode]
+    page.setParent(workspace.tabs.widget(index))
     workspace.pages[index] = page
     workspace._current_index = index
     workspace._current_page = page
@@ -274,3 +300,204 @@ def test_real_pages_snapshot_without_starting_backends(app):
         assert len(set(expected)) == 7
     finally:
         window.close()
+
+
+@pytest.mark.parametrize("axis", ["cfo", "doppler"])
+@pytest.mark.parametrize("coordinates", [[], [0.0], [0.0, 100.0]])
+def test_scan_numpy_coordinates_use_point_count_instead_of_truth_value(app, axis, coordinates):
+    from waveform_sim.ui.main_window import MainWindow
+    from waveform_sim.ui.platform_ai_context import build_platform_context
+
+    window = MainWindow()
+    page = _page("Compare")
+    page._scan_results = {
+        "config": {"source": "scan"},
+        axis: {"OFDM": {"x": np.asarray(coordinates), "ber": np.zeros(len(coordinates))}},
+    }
+    _install_active_page(window, "simulation", 4, page)
+    try:
+        context = build_platform_context(window)
+        platform = context["platform_context"]
+        assert platform["has_results"] is bool(coordinates)
+        assert platform["result_config"] == ({"source": "scan"} if coordinates else None)
+        assert bool(platform["cached_results"]) is bool(coordinates)
+        json.dumps(context, allow_nan=False)
+    finally:
+        window.close()
+
+
+def test_real_multi_point_scan_results_can_open_the_assistant(app):
+    from waveform_sim.ui.compare_workers import _ScanWorker
+    from waveform_sim.ui.main_window import MainWindow
+
+    window = MainWindow()
+    try:
+        window.open_workspace("simulation")
+        window.simulation_workspace.tabs.setCurrentIndex(4)
+        page = window.simulation_workspace.pages[4]
+        params = dict(snr_db=12.0, mod_order="QPSK", frames=1, seed=42,
+                      receiver_mode="full_mmse", cfo_axis=np.array([0.0, 100.0]),
+                      doppler_axis=np.array([0.0]), fixed_cfo=0.0, fixed_doppler=0.0)
+        _ScanWorker(page._scan_results, page._scan_lock, threading.Event(), params).run()
+        assert page._scan_results["done"] and not page._scan_results["error"]
+        assert isinstance(page._scan_results["cfo"]["OFDM"]["x"], np.ndarray)
+        page._refresh_scan_plots()
+        page.tabs.setCurrentIndex(1)
+
+        dialog = window.ai_assistant.open()
+        platform = dialog._platform_context["platform_context"]
+        assert platform["has_results"] is True
+        assert platform["result_config"]["frames"] == 1
+        assert platform["result_configs"]["scan"]["cfo_axis"]["array_shape"] == [2]
+        assert dialog._platform_context["chart_context"]["has_data"] is True
+        json.dumps(dialog._platform_context, allow_nan=False)
+    finally:
+        window.close()
+
+
+def test_fresh_simulation_pages_have_no_experimental_results(app):
+    from waveform_sim.ui.main_window import MainWindow
+    from waveform_sim.ui.platform_ai_context import build_platform_context
+
+    window = MainWindow()
+    try:
+        window.open_workspace("simulation")
+        for index in range(5):
+            window.simulation_workspace.tabs.setCurrentIndex(index)
+            context = build_platform_context(window)
+            assert context["platform_context"]["running"] is False
+            assert context["platform_context"]["has_results"] is False
+            assert context["chart_context"]["has_data"] is False
+            if index == 1:
+                profile = next(series for chart in context["chart_context"]["charts"]
+                               for series in chart["series"] if series["attr_name"] == "channel_scatter")
+                assert profile["finite_points"] > 0
+                assert profile["kind"] == "reference"
+        assert window.hardware_workspace.pages == {}
+    finally:
+        window.close()
+
+
+def test_fresh_ofdm_result_shortcut_stays_local_with_static_profile(app):
+    from waveform_sim.ui.main_window import MainWindow
+
+    window = MainWindow()
+    config_calls = []
+    try:
+        window.open_workspace("simulation")
+        window.simulation_workspace.tabs.setCurrentIndex(1)
+        dialog = window.ai_assistant.open()
+        dialog._config_provider = lambda: config_calls.append(True)
+        dialog.quick_buttons[1].click()
+        assert config_calls == []
+        assert dialog.messages[-1] == {"role": "assistant", "content": "当前还没有可解释的结果图，请先运行测试。"}
+        assert dialog._analysis_active is False
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("source", ["study", "live"])
+def test_zero_error_results_keep_their_chart_analysis_evidence(app, source):
+    from waveform_sim.ui.main_window import MainWindow
+    from waveform_sim.ui.platform_ai_context import build_platform_context
+
+    window = MainWindow()
+    page = _page("OFDM")
+    plot = pg.PlotWidget(title="Zero-error BER")
+    page.layout().addWidget(plot)
+    page.zero_curve = plot.plot([0.0], [0.0038], name="Wilson upper bound")
+    if source == "study":
+        page._study_results = [{"ber": 0.0, "errors": 0, "bits": 1000}]
+        page._study_config = {"frames": 10}
+    else:
+        page._last_live_snapshot = {"cumulative_bits": 1000, "cumulative_ber": 0.0}
+        page._live_config = {"frames": 10}
+    _install_active_page(window, "simulation", 1, page)
+    try:
+        context = build_platform_context(window)
+        assert context["chart_context"]["charts"][0]["series"][0]["kind"] == "reference"
+        assert context["platform_context"]["has_results"] is True
+        assert context["platform_context"]["result_config"] == {"frames": 10}
+        assert context["chart_context"]["has_data"] is True
+    finally:
+        window.close()
+
+
+def test_real_ofdm_zero_error_live_result_keeps_run_config_after_stop_and_edits(app, monkeypatch):
+    from waveform_sim.ui.main_window import MainWindow
+
+    window = MainWindow()
+    runner = None
+    try:
+        window.simulation_workspace.tabs.setCurrentIndex(1)
+        window.open_workspace("simulation")
+        page = window.simulation_workspace.pages[1]
+        page.preset_combo.setCurrentIndex(page.preset_combo.findData("awgn"))
+        page.fft_combo.setCurrentIndex(page.fft_combo.findData(64))
+        page.velocity_spin.setValue(0.0)
+        page.snr_spin.setValue(50.0)
+        page.seed_spin.setValue(42)
+        page._on_start_clicked()
+        runner = page.tb
+        assert runner is not None
+        run_config = asdict(runner.config)
+
+        deadline = time.monotonic() + 3.0
+        while runner.snapshot().get("frames", 0) < 1:
+            assert time.monotonic() < deadline, "OFDM did not publish a complete numerical frame"
+            QTest.qWait(10)
+        assert page._on_stop_clicked()
+        assert page.tb is None and not runner._thread.is_alive()
+        page.snr_spin.setValue(5.0)
+        page.seed_spin.setValue(987)
+
+        context = window.ai_assistant.snapshot()
+        platform = context["platform_context"]
+        assert platform["running"] is False
+        assert platform["has_results"] is True
+        assert platform["result_config"] == run_config
+        assert platform["result_configs"]["live"] == run_config
+        live = next(result["value"] for result in platform["cached_results"] if result["name"] == "live")
+        assert live["frames"] >= 1 and live["cumulative_bits"] > 0
+        assert live["cumulative_errors"] == 0 and live["cumulative_ber"] == 0.0
+        edited = {item["attr_name"]: item["value"] for item in platform["controls"]["parameters"]}
+        assert edited["snr_spin"] == 5.0 and edited["seed_spin"] == 987
+        zero = next(series for chart in context["chart_context"]["charts"]
+                    for series in chart["series"] if series["attr_name"] == "live_zero_curve")
+        assert zero["kind"] == "reference" and zero["finite_points"] >= 1
+        assert zero["y_min"] > 0.0
+        assert context["chart_context"]["has_data"] is True
+        json.dumps(context, allow_nan=False)
+
+        # A new run has no result until its first complete frame. Old plots must
+        # not survive with their original configuration ownership discarded.
+        class PendingRunner:
+            def __init__(self, config):
+                self.config = config
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def wait(self, timeout=None):
+                pass
+
+            def snapshot(self):
+                return {}
+
+        monkeypatch.setattr("waveform_sim.ui.ofdm_tab.OfdmNtnRunner", PendingRunner)
+        page._on_start_clicked()
+        pending = window.ai_assistant.snapshot()
+        assert pending["platform_context"]["running"] is True
+        assert pending["platform_context"]["has_results"] is False
+        assert pending["platform_context"]["result_config"] is None
+        assert pending["chart_context"]["has_data"] is False
+    finally:
+        try:
+            if runner is not None:
+                runner.stop()
+                runner.wait(timeout=3.0)
+        finally:
+            window.close()

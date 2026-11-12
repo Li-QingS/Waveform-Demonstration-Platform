@@ -1,4 +1,5 @@
 import json
+from io import BytesIO
 from urllib.error import HTTPError
 
 import pytest
@@ -24,8 +25,8 @@ class _Response:
     def __exit__(self, *args):
         return False
 
-    def read(self):
-        return json.dumps(self.payload).encode("utf-8")
+    def read(self, size=-1):
+        return json.dumps(self.payload).encode("utf-8")[:size if size >= 0 else None]
 
     def getcode(self):
         return self.status
@@ -329,3 +330,45 @@ def test_platform_context_is_bounded_and_redacts_key_from_nested_fields():
     prompt = captured["messages"][-1]["content"]
     assert "平台页面上下文已截断" in prompt
     assert len(prompt) < 18000
+
+
+@pytest.mark.parametrize("call", [analyze_log, chat_with_assistant])
+def test_oversized_ai_response_is_bounded_closed_and_rejected(call):
+    class Response(BytesIO):
+        def __init__(self):
+            super().__init__(b"x" * (3 * 1024 * 1024))
+            self.read_sizes = []
+
+        def read(self, size=-1):
+            self.read_sizes.append(size)
+            return super().read(size)
+
+    response = Response()
+    with pytest.raises(RuntimeError, match="响应过大"):
+        call("evidence", DeepSeekConfig("https://example.test", "model", "test-secret"),
+             opener=lambda *_args, **_kwargs: response)
+    assert response.closed
+    assert all(0 < size <= 2 * 1024 * 1024 + 1 for size in response.read_sizes)
+
+
+@pytest.mark.parametrize("call", [analyze_log, chat_with_assistant])
+def test_oversized_http_error_body_is_bounded_closed_and_hidden(call):
+    class ErrorBody(BytesIO):
+        def __init__(self):
+            super().__init__(b"private-error-detail" * 1000)
+            self.read_sizes = []
+
+        def read(self, size=-1):
+            self.read_sizes.append(size)
+            return super().read(size)
+
+    body = ErrorBody()
+
+    def opener(request, timeout):
+        raise HTTPError(request.full_url, 502, "Bad Gateway", {}, body)
+
+    with pytest.raises(RuntimeError, match="HTTP 502") as error:
+        call("evidence", DeepSeekConfig("https://example.test", "model", "test-secret"), opener=opener)
+    assert body.closed
+    assert "private-error-detail" not in str(error.value)
+    assert all(0 < size <= 4097 for size in body.read_sizes)

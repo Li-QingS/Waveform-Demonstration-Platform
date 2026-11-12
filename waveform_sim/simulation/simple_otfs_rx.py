@@ -1,16 +1,14 @@
 
 # -*- coding: utf-8 -*-
 """
-simple_otfs_rx_new.py
-
-工程接收机口径的 UI 兼容 OTFS 接收机：
+旧版 UI/CLI 兼容 OTFS 演示接收机：
 1. 保持现有 UI 接口兼容；
 2. 使用 CP-OTFS 帧结构：同步前导 + DD 冲激训练帧 + DD 数据帧；
 3. 接收端用同步前导做粗同步和粗 CFO 校正；
 4. 训练帧在 DD 域估计等效二维卷积核；
-5. 数据帧只使用训练帧估计得到的 DD 域稀疏等效信道核做 2D FFT-LMMSE 均衡，再用 DD pilots 做轻量残余相位/增益修正。
+5. 从训练估计的 DD 稀疏 LMMSE、TF 单抽头 MMSE，以及已知真实路径的 Doppler-aware LMMSE 三条支路中，按 DD 导频误差选择输出。
 
-本版本不再调用 oracle/model-assisted TF-LMMSE，也不再用真实信道生成 fallback 核；BER/EVM 反映工程接收机在当前训练和导频开销下的实际检测结果。
+第三条支路使用仿真真实信道，是 model-assisted 演示参考；此兼容模型的 BER/EVM 不能作为纯导频接收机性能。当前星地 OTFS 研究页使用独立的 otfs_ntn 模型，不调用这里的参考支路。
 """
 
 import threading
@@ -827,8 +825,8 @@ class _LegacyOTFSTransceiver:
         return x.astype(np.complex128)
 
     def _oracle_tf_lmmse_detect(self, y_data_tf: np.ndarray, delays, gains, fd_list, noise_var: float, data_start_sample: int) -> np.ndarray:
-        # Debug/theoretical upper-bound helper retained for compatibility.
-        # The practical OTFS receiver path above does not call this function.
+        # Model-assisted candidate in this legacy demonstration receiver.
+        # It uses true path parameters, unlike the two training-only candidates.
         F = np.fft.fft(np.eye(self.M), axis=0) / np.sqrt(self.M)
         Fh = F.conj().T
         x_hat_tf = np.zeros_like(y_data_tf, dtype=np.complex128)
@@ -856,22 +854,6 @@ class _LegacyOTFSTransceiver:
                 S[row, col] = 1.0
             H += complex(h) * D @ S
         return H
-
-    def _build_oracle_dd_kernel(self, delays, gains, fd_list, sample_offset: int, cfo_hz: float = 0.0) -> np.ndarray:
-        rx = _apply_time_varying_channel(
-            self._train_time,
-            delays,
-            gains,
-            fd_list,
-            sample_rate=self.sample_rate,
-            cfo_hz=cfo_hz,
-            sample_offset=sample_offset,
-        )
-        rx_slots = self._split_slots(rx)
-        y_tf = self._time_slots_to_tf(rx_slots)
-        y_dd = self._tf_to_dd(y_tf)
-        h = y_dd / max(self._train_pilot_amp, 1e-12)
-        return self._smooth_small_2d(h)
 
     def _dd_lmmse_equalize(self, y_dd: np.ndarray, h_dd: np.ndarray, noise_var: float) -> np.ndarray:
         H = np.fft.fft2(h_dd)
@@ -1041,20 +1023,6 @@ class _LegacyOTFSTransceiver:
         ref = self._pilot_dd_grid[self.pilot_rows[:, None], self.data_cols[None, :]]
         rx = x_dd[self.pilot_rows[:, None], self.data_cols[None, :]]
         return float(np.sqrt(np.mean(np.abs(rx - ref) ** 2) / (np.mean(np.abs(ref) ** 2) + 1e-12)))
-
-    @staticmethod
-    def _smooth_small_2d(h: np.ndarray) -> np.ndarray:
-        fk = np.array([0.2, 0.6, 0.2], dtype=np.float64)
-        tk = np.array([0.25, 0.5, 0.25], dtype=np.float64)
-        tmp = np.zeros_like(h)
-        for n in range(h.shape[1]):
-            col = np.pad(h[:, n], (1, 1), mode="wrap")
-            tmp[:, n] = np.convolve(np.real(col), fk, mode="valid") + 1j * np.convolve(np.imag(col), fk, mode="valid")
-        out = np.zeros_like(tmp)
-        for m in range(tmp.shape[0]):
-            row = np.pad(tmp[m, :], (1, 1), mode="wrap")
-            out[m, :] = np.convolve(np.real(row), tk, mode="valid") + 1j * np.convolve(np.imag(row), tk, mode="valid")
-        return out
 
     @staticmethod
     def _get_bits_per_symbol(mod_order: str) -> int:

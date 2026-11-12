@@ -51,8 +51,6 @@ class HardwareRunRecorder:
             if self._last_frame_id is None
             else max(0, frame_id - self._last_frame_id - 1)
         )
-        self._last_frame_id = frame_id
-
         metrics = {
             "frame_id": frame_id,
             "recording_type": "polling_snapshot",
@@ -69,6 +67,7 @@ class HardwareRunRecorder:
             "frames_decode_ok": status.get("frames_decode_ok"),
         }
         self.service.log_metrics(metrics)
+        self._last_frame_id = frame_id
         return True
 
     def finish(self, summary: Optional[Dict[str, Any]] = None) -> None:

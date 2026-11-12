@@ -16,7 +16,6 @@ import gc
 import importlib
 import time
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -880,6 +879,9 @@ class HardwareTestTab(QWidget):
         wave_config = WaveformConfig(
             waveform=waveform,
             mod_order=self.mod_order_combo.currentText().strip(),
+            equalizer=self.equalizer_combo.currentText().strip(),
+            c1=float(self.c1_spin.value()),
+            c2=float(self.c2_spin.value()),
             center_freq_hz=float(self.fc_spin.value()),
             sample_rate_hz=float(self.samp_rate_spin.value()),
             seed=int(ntn.get("ntn_seed", 42)),
@@ -1143,7 +1145,7 @@ class HardwareTestTab(QWidget):
         waveform = self._current_waveform()
         identity = self._current_identity()
         try:
-            self._dispose_backend(clear_plots=False, strict=True)
+            self._dispose_backend(clear_plots=False)
         except Exception as exc:
             self.decode_status_label.setText(
                 f"解调状态：停止旧后端失败，已取消创建新后端：{type(exc).__name__}: {exc}"
@@ -1189,42 +1191,28 @@ class HardwareTestTab(QWidget):
             QApplication.restoreOverrideCursor()
             self._update_button_states()
 
-    def _dispose_backend(self, clear_plots: bool = True, *, strict: bool = False):
+    def _dispose_backend(self, clear_plots: bool = True):
         self.update_timer.stop()
         backend = self.backend
-        shutdown_complete = True
 
         if backend is not None:
             try:
                 backend.stop()
-            except Exception as exc:
-                shutdown_complete = False
-                self._log(f"停止后端时出现异常：{type(exc).__name__}: {exc}")
-                if strict:
-                    if self.test_running:
-                        self.update_timer.start()
-                    raise
-            try:
                 if hasattr(backend, "wait"):
                     backend.wait()
             except Exception as exc:
-                shutdown_complete = False
-                self._log(f"等待后端退出时出现异常：{type(exc).__name__}: {exc}")
-                if strict:
-                    if self.test_running:
-                        self.update_timer.start()
-                    raise
+                self._log(f"释放后端失败，保留后端及结果记录：{type(exc).__name__}: {exc}")
+                if self.test_running:
+                    self.update_timer.start()
+                raise
         if self._hardware_recorder is not None:
-            if shutdown_complete:
-                try:
-                    final_status = self._capture_final_hardware_status()
-                except Exception as exc:
-                    self._finish_hardware_run(error=f"{type(exc).__name__}: {exc}")
-                    self._log(f"读取硬件最终状态失败：{type(exc).__name__}: {exc}")
-                else:
-                    self._finish_hardware_run(final_status)
-            elif not strict:
-                self._finish_hardware_run(error="停止硬件后端失败，最终测量状态未知")
+            try:
+                final_status = self._capture_final_hardware_status()
+            except Exception as exc:
+                self._finish_hardware_run(error=f"{type(exc).__name__}: {exc}")
+                self._log(f"读取硬件最终状态失败：{type(exc).__name__}: {exc}")
+            else:
+                self._finish_hardware_run(final_status)
         self.backend = None
         self.backend_waveform = None
         self._backend_identity = None
@@ -1336,7 +1324,17 @@ class HardwareTestTab(QWidget):
             self._update_button_states()
 
     def _on_disconnect_clicked(self):
-        self._dispose_backend(clear_plots=True)
+        self._scan_active = False
+        self._scan_plan = None
+        self._scan_transitioning = False
+        try:
+            self._dispose_backend(clear_plots=True)
+        except Exception as exc:
+            self.decode_status_label.setText(
+                f"解调状态：USRP 释放失败，后端仍保留，请重试停止或释放：{type(exc).__name__}: {exc}"
+            )
+            self._update_button_states()
+            return
         self.decode_status_label.setText("解调状态：USRP 已释放。")
         self._log("USRP 后端已释放。")
 
@@ -1770,9 +1768,7 @@ class HardwareTestTab(QWidget):
         self._scan_active = False
         self._scan_plan = None
         self._scan_transitioning = False
-        self._dispose_backend(clear_plots=False, strict=True)
-        if self._hardware_recorder is not None:
-            run_dir = self._finish_hardware_run()
+        self._dispose_backend(clear_plots=False)
         if had_backend:
             self.decode_status_label.setText(
                 f"解调状态：已停止并释放 USRP；{self._measurement_summary(self._last_run_status)}"

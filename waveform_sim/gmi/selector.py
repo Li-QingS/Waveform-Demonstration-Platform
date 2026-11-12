@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import threading
-from typing import Dict, Tuple
+from typing import Tuple
 
 from .model import ChannelState, SelectionDecision, TokenScore, TransceiverLibrary
 from .scoring import score_library

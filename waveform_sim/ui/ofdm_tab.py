@@ -6,11 +6,11 @@ import threading
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
-    QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+    QComboBox, QDoubleSpinBox, QFileDialog,
     QHeaderView, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
-    QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
+    QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget,
 )
 
@@ -29,16 +29,23 @@ NAMES = {'pilot_ls': '导频 LS', 'ideal': '理想 CSI 参考', 'uncompensated':
 class OfdmTab(BaseWaveformTab):
     study_point = pyqtSignal(int, object)
     study_finished = pyqtSignal(int, str)
+    STOP_WAIT_SECONDS = .05
 
     def __init__(self):
         super().__init__('OFDM')
         self.tb = None
+        self._live_config = None
+        self._last_live_snapshot = None
         self._study_token = 0
         self._study_stop = threading.Event()
         self._study_results = []
         self._study_config = None
         self._study_axis = 'ebn0'
         self._study_values = []
+        self._live_stopping = False
+        self._study_stopping = False
+        self._live_stop_status = None
+        self._study_finish_message = None
         self._last_frame = 0
         self._live_x, self._live_y, self._live_upper = [], [], []
         self._build_controls()
@@ -46,6 +53,9 @@ class OfdmTab(BaseWaveformTab):
         self.update_timer = QTimer(self)
         self.update_timer.setInterval(160)
         self.update_timer.timeout.connect(self._refresh_plots)
+        self._stop_timer = QTimer(self)
+        self._stop_timer.setInterval(50)
+        self._stop_timer.timeout.connect(self._poll_stopping_tasks)
         self.btn_start.clicked.connect(self._on_start_clicked)
         self.btn_stop.clicked.connect(self._on_stop_clicked)
         self.study_point.connect(self._on_study_point)
@@ -53,36 +63,6 @@ class OfdmTab(BaseWaveformTab):
         self._apply_preset(0)
         self._set_ui_enabled(True)
         self._update_ofdm_info_panel(False)
-
-    @staticmethod
-    def _combo(items):
-        box = QComboBox()
-        for text, data in items:
-            box.addItem(text, data)
-        return box
-
-    @staticmethod
-    def _number(lo, hi, value, decimals=2, suffix=''):
-        spin = QDoubleSpinBox()
-        spin.setRange(lo, hi)
-        spin.setDecimals(decimals)
-        spin.setValue(value)
-        spin.setSuffix(suffix)
-        return spin
-
-    def _page(self, title):
-        content = QWidget()
-        form = QFormLayout(content)
-        form.setContentsMargins(8, 8, 8, 8)
-        form.setVerticalSpacing(7)
-        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
-        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setWidget(content)
-        self.parameter_tabs.addTab(scroll, title)
-        return form
 
     def _build_controls(self):
         self.param_group.hide()
@@ -173,15 +153,6 @@ class OfdmTab(BaseWaveformTab):
                        self.compensation_spin, self.cfo_spin, self.doppler_spin,
                        self.delay_scale_spin, self.cp_spin):
             widget.valueChanged.connect(lambda *_: self._update_ofdm_info_panel(self.tb is not None))
-
-    def _style_plot(self, plot):
-        plot.setBackground((250, 250, 250))
-        plot.showGrid(x=True, y=True, alpha=.35)
-        for name in ('left', 'bottom'):
-            plot.getAxis(name).setPen(pg.mkPen(60, 60, 60))
-            plot.getAxis(name).setTextPen(pg.mkPen(60, 60, 60))
-        plot.getViewBox().setBorder(pg.mkPen(225, 225, 225))
-        plot.setMinimumSize(230, 165)
 
     def _build_plots(self):
         layout = self.plot_panel.layout()
@@ -298,7 +269,8 @@ class OfdmTab(BaseWaveformTab):
         ).validated()
 
     def _set_ui_enabled(self, controls_enabled):
-        busy = not controls_enabled or self._auto_ber_snr_active
+        busy = (not controls_enabled or self.tb is not None
+                or self._auto_ber_snr_active or self._study_stopping)
         self.btn_start.setEnabled(not busy)
         self.btn_stop.setEnabled(self.tb is not None)
         self.btn_auto_ber_snr.setEnabled(not busy)
@@ -307,55 +279,111 @@ class OfdmTab(BaseWaveformTab):
             for widget in self.parameter_tabs.findChildren((QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPushButton)):
                 widget.setEnabled(not busy)
         self.observe_combo.setEnabled(True)
-        self.export_button.setEnabled(bool(self._study_results) and not self._auto_ber_snr_active)
+        self.export_button.setEnabled(bool(self._study_results) and not busy)
 
     def _on_start_clicked(self):
+        if self._live_stopping or self._study_stopping:
+            return
         try:
             config = self._collect_config()
-            self._stop_auto_ber_snr_sweep()
-            self._on_stop_clicked()
+            self._stop_auto_ber_snr_sweep(strict=True)
+            self._stop_live(strict=True)
             self._tasks_suspended = False
-            self.tb = OfdmNtnRunner(config)
+            runner = OfdmNtnRunner(config)
+            runner.start()
+            self.tb = runner
+            self._live_config = config
+            self._last_live_snapshot = None
             self._last_frame = 0
             self._live_x, self._live_y, self._live_upper = [], [], []
             self.ber_curve.clear(); self.live_zero_curve.clear()
-            self.tb.start()
+            self.spectrum_curve.clear()
+            self.constellation_scatter.clear()
             self.update_timer.start()
             self.plot_tabs.setCurrentIndex(0)
             self._set_ui_enabled(False)
             self._update_ofdm_info_panel(True)
         except Exception as exc:
-            self._on_stop_clicked()
+            self._set_ui_enabled(self.tb is None)
             self.update_info_panel(status_text=f'仿真未启动：{exc}')
 
-    def _on_stop_clicked(self):
+    def _stop_live(self, strict=False, status_text=None):
         self.update_timer.stop()
-        if self.tb is not None:
-            self.tb.stop(); self.tb.wait(timeout=1.5); self.tb = None
+        if status_text is not None:
+            self._live_stop_status = status_text
+        backend = self.tb
+        if backend is not None:
+            try:
+                backend.stop()
+                backend.wait(timeout=self.STOP_WAIT_SECONDS)
+            except Exception as exc:
+                self._live_stopping = True
+                self._stop_timer.start()
+                self._set_ui_enabled(False)
+                self.update_info_panel(
+                    metrics={'运行状态': '正在停止，请稍候'},
+                    status_text=f'停止尚未完成：{exc}。任务退出前不能开始新仿真或离开页面。',
+                )
+                if strict:
+                    raise
+                return False
+        self._finish_live_stop()
+        return True
+
+    def _finish_live_stop(self):
+        # Publish the last complete frame before releasing its runner.  An
+        # error snapshot must not recursively request another stop here.
+        self._refresh_plots(force=True, stop_on_error=False)
+        self.tb = None
+        self._live_stopping = False
         self._set_ui_enabled(True)
-        self.update_info_panel(metrics={'运行状态': '已停止（保留结果）'})
+        self.update_info_panel(
+            metrics={'运行状态': '扫描正在停止' if self._study_stopping else '已停止（保留结果）'},
+            status_text=self._live_stop_status or '仿真已停止，保留当前结果。',
+        )
+        self._live_stop_status = None
+        if not self._study_stopping:
+            self._stop_timer.stop()
 
-    @staticmethod
-    def _upper_limit(errors, bits):
-        if bits <= 0:
-            return float('nan')
-        z = 1.95996398454; p = errors / bits
-        return (p + z*z/(2*bits) + z*np.sqrt(p*(1-p)/bits+z*z/(4*bits*bits))) / (1+z*z/bits)
+    def _poll_stopping_tasks(self):
+        if self._live_stopping and self.tb is not None:
+            try:
+                self.tb.wait(timeout=0)
+            except TimeoutError:
+                pass
+            except Exception as exc:
+                self.update_info_panel(status_text=f'停止尚未完成：{exc}。请重试停止仿真。')
+            else:
+                self._finish_live_stop()
+        if self._study_stopping:
+            worker = self._ber_snr_sweep_thread
+            if worker is None or not worker.is_alive():
+                self._finish_study(self._study_finish_message or '已停止，保留已完成点')
+        if not self._live_stopping and not self._study_stopping:
+            self._stop_timer.stop()
 
-    def _refresh_plots(self, force=False):
-        if self.tb is None or not hasattr(self.tb, 'snapshot'):
-            return
-        frame = self.tb.snapshot()
+    def suspend_tasks(self):
+        """Keep ownership and block navigation until both workers have exited."""
+        study_stopped = self._stop_auto_ber_snr_sweep()
+        live_stopped = self._stop_live()
+        if not study_stopped or not live_stopped:
+            raise TimeoutError('OFDM 任务正在停止，请稍后再离开页面')
+        self._tasks_suspended = True
+
+    def _refresh_plots(self, force=False, stop_on_error=True):
+        frame = (self.tb.snapshot() if self.tb is not None and hasattr(self.tb, 'snapshot')
+                 else self._last_live_snapshot)
         if not frame:
             return
         if 'error' in frame:
-            self._on_stop_clicked()
-            self.update_info_panel(status_text=f'仿真失败：{frame["error"]}')
+            if stop_on_error:
+                self._stop_live(status_text=f'仿真失败：{frame["error"]}')
             return
         number = frame['frames']
+        self._last_live_snapshot = frame
         if number == self._last_frame and not force:
             return
-        config = self.tb.config
+        config = self._live_config if self._live_config is not None else self.tb.config
         samples = frame['rx_samples']
         fs = config.fft_len * config.subcarrier_spacing_hz
         freq, psd = compute_spectrum(samples, fs)
@@ -378,7 +406,9 @@ class OfdmTab(BaseWaveformTab):
         self.live_zero_curve.setData(x[zero], upper[zero])
         self.live_zero_curve.setToolTip('三角标记表示零误码样本的 95% Wilson 上界；原始 BER 仍为 0。')
         self.update_info_panel(metrics={
-            '运行状态': f'运行中 · {number} 帧', 'Eb/N0': f'{config.ebn0_db:.1f} dB',
+            '运行状态': (f'运行中 · {number} 帧' if self.tb is not None
+                         else '已停止（保留结果）'),
+            'Eb/N0': f'{config.ebn0_db:.1f} dB',
             'BER': f'{frame["cumulative_ber"]:.3g} ({frame["cumulative_errors"]}/{frame["cumulative_bits"]})',
             'FER': f'{frame["cumulative_fer"]:.3g}', '同步度量': f'{frame["evm_percent"]:.2f} %',
         })
@@ -416,7 +446,7 @@ class OfdmTab(BaseWaveformTab):
         self.status_text_label.setToolTip(json.dumps(summary, ensure_ascii=False, indent=2))
 
     def _start_auto_ber_snr_sweep(self):
-        if self._auto_ber_snr_active:
+        if self._auto_ber_snr_active or self._live_stopping or self._study_stopping:
             return
         try:
             config = self._collect_config()
@@ -438,11 +468,16 @@ class OfdmTab(BaseWaveformTab):
         except ValueError as exc:
             QMessageBox.information(self, '扫描参数', str(exc))
             return
-        self._on_stop_clicked()
+        try:
+            self._stop_live(strict=True)
+        except Exception as exc:
+            self.study_progress.setText(f'扫描未启动：{exc}')
+            return
         self._tasks_suspended = False
         self._study_token += 1
         token = self._study_token
         self._study_stop = threading.Event()
+        self._study_finish_message = None
         stop = self._study_stop
         self._study_config, self._study_axis, self._study_values = config, axis, values
         self._study_results = []
@@ -482,23 +517,38 @@ class OfdmTab(BaseWaveformTab):
                 except RuntimeError:
                     stop.set()
         self._ber_snr_sweep_thread = threading.Thread(target=work, daemon=True, name='ofdm-ntn-study')
-        self._ber_snr_sweep_thread.start()
+        try:
+            self._ber_snr_sweep_thread.start()
+        except Exception as exc:
+            self._ber_snr_sweep_thread = None
+            self._auto_ber_snr_active = False
+            self._set_ui_enabled(True)
+            self.study_progress.setText(f'扫描未启动：{exc}')
 
-    def _stop_auto_ber_snr_sweep(self):
+    def _stop_auto_ber_snr_sweep(self, strict=False):
         self._study_token += 1
         self._study_stop.set()
         worker = self._ber_snr_sweep_thread
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
-            worker.join(timeout=1.7)
-        was_running = self._auto_ber_snr_active
-        self._auto_ber_snr_active = False
-        if hasattr(self, 'export_button'):
-            self._set_ui_enabled(self.tb is None)
-            if was_running:
-                self.study_progress.setText(f'已停止 · 保留 {len(self._study_results)} 个完整点')
+            worker.join(timeout=self.STOP_WAIT_SECONDS)
+        if worker is not None and worker.is_alive():
+            self._study_stopping = True
+            self._study_finish_message = '已停止，保留已完成点'
+            self._stop_timer.start()
+            self._set_ui_enabled(False)
+            self.study_progress.setText('扫描正在停止，请稍候；任务退出前不能开始新仿真或离开页面。')
+            if strict:
+                raise TimeoutError('OFDM 性能扫描尚未退出')
+            return False
+        if self._auto_ber_snr_active or self._study_stopping:
+            self._finish_study('已停止，保留已完成点')
+        else:
+            self._ber_snr_sweep_thread = None
+        return True
 
     def _on_study_point(self, token, point):
-        if token != self._study_token or self._tasks_suspended:
+        if (token != self._study_token or self._tasks_suspended
+                or not self._auto_ber_snr_active or self._study_stopping):
             return
         self._study_results.append(point)
         scale = 1000. if self._study_axis == 'spacing' else 1.
@@ -526,6 +576,18 @@ class OfdmTab(BaseWaveformTab):
     def _on_study_finished(self, token, message):
         if token != self._study_token or self._tasks_suspended:
             return
+        worker = self._ber_snr_sweep_thread
+        if worker is not None and worker.is_alive():
+            self._study_stopping = True
+            self._study_finish_message = message
+            self._stop_timer.start()
+            return
+        self._finish_study(message)
+
+    def _finish_study(self, message):
+        self._ber_snr_sweep_thread = None
+        self._study_stopping = False
+        self._study_finish_message = None
         self._auto_ber_snr_active = False
         self._set_ui_enabled(self.tb is None)
         self.study_progress.setText(f'{message} · {len(self._study_results)} / {len(self._study_values)} 点')

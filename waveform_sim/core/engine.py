@@ -282,10 +282,13 @@ class LinkSimulator:
             f"adaptive tuning not available for {self.config.waveform}"
         )
 
-    def stop_adaptive_tuning(self) -> None:
+    def stop_adaptive_tuning(self, timeout: Optional[float] = None) -> None:
         stop = getattr(self._backend, "stop_adaptive_tuning", None)
         if stop is not None:
-            stop()
+            if timeout is None:
+                stop()
+            else:
+                stop(timeout=timeout)
 
     def get_adaptive_status(self) -> Dict:
         backend = self._backend

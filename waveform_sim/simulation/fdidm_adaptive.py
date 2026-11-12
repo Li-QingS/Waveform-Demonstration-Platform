@@ -962,7 +962,7 @@ class FDIDMSimAdaptiveMixin:
         self._ensure_adaptive_worker()
         return True
 
-    def stop_adaptive_tuning(self) -> None:
+    def stop_adaptive_tuning(self, timeout: float = 2.0) -> None:
         with self._adaptive_lock:
             self._adaptive_context_epoch = int(self._adaptive_context_epoch) + 1
             self.adaptive_enabled = False
@@ -977,7 +977,7 @@ class FDIDMSimAdaptiveMixin:
         self._adaptive_search_event.set()
         for thread in (self._adaptive_metric_thread, self._adaptive_search_thread):
             if thread is not None and thread is not threading.current_thread():
-                thread.join(timeout=2.0)
+                thread.join(timeout=timeout)
         with self._adaptive_lock:
             if (
                 self._adaptive_metric_thread is not None

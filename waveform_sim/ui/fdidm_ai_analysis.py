@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from PyQt5.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, QTimer, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QPointF, QRectF, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import (
     QColor, QFont, QFontDatabase, QFontMetrics, QLinearGradient, QPainter,
     QPainterPath, QPen, QRadialGradient, QTextBlockFormat, QTextCharFormat, QTextCursor,
@@ -241,6 +241,8 @@ class FDIDMAIAnalysisWorker(QObject):
 
     def run(self) -> None:
         try:
+            if self._cancel_event.is_set():
+                return
             answer = ai_log_analyzer.chat_with_assistant(
                 self.message,
                 self.config,
@@ -290,6 +292,7 @@ class FDIDMAIAnalysisDialog(QDialog):
         self._analysis_active = False
         self._worker = None
         self._worker_thread = None
+        self._worker_token = None
         self._pending = None
         self._history = []
         self._chart_followups = False
@@ -835,6 +838,9 @@ class FDIDMAIAnalysisDialog(QDialog):
     def send_message(self, message=None, intent="chat") -> None:
         if self._analysis_active:
             return
+        if self._worker is not None:
+            self.status_label.setText("上次请求仍在结束，请稍后重试。")
+            return
         platform_snapshot = self._fresh_platform_context()
         if self._source_kind in {"none", "current"}:
             current_log = platform_snapshot.get("log_text") if platform_snapshot else None
@@ -937,6 +943,7 @@ class FDIDMAIAnalysisDialog(QDialog):
             intent=intent,
         )
         self._worker = worker
+        self._worker_token = token
         dialog_ref = weakref.ref(self)
         worker.succeeded.connect(
             lambda answer, request_token=token, request_message=message, request_context=self._context_id,
@@ -953,7 +960,12 @@ class FDIDMAIAnalysisDialog(QDialog):
         )
         thread = threading.Thread(target=worker.run, name="fdidm-ai-chat", daemon=True)
         self._worker_thread = thread
-        thread.start()
+        try:
+            thread.start()
+        except (RuntimeError, OSError) as exc:
+            worker.cancel()
+            self._handle_failure(token, str(exc))
+            self._handle_completed(token)
 
     def _current_chart_context(self) -> dict:
         try:
@@ -1021,19 +1033,26 @@ class FDIDMAIAnalysisDialog(QDialog):
                 {"role": "assistant", "content": answer},
             ))
         self.status_label.setText("已回复。")
+        # A result is emitted only after the remote call returned. Release the
+        # request slot with its visible answer, rather than waiting for a second
+        # queued signal; a late completion cannot clear a newer token's worker.
+        self._handle_completed(token)
 
     def _handle_failure(self, token: int, error: str) -> None:
         if token != self._request_token or not self._analysis_active:
             return
         self._replace_pending(f"分析失败: {self._redact(error)}")
         self.status_label.setText("请求失败。")
+        self._handle_completed(token)
 
     def _handle_completed(self, token: int) -> None:
+        if token == self._worker_token:
+            self._worker = None
+            self._worker_thread = None
+            self._worker_token = None
         if token != self._request_token:
             return
         self._analysis_active = False
-        self._worker = None
-        self._worker_thread = None
         self._set_request_controls(True)
 
     @staticmethod
@@ -1116,8 +1135,8 @@ class FDIDMAIAnalysisDialog(QDialog):
             self._worker.cancel()
         if self._analysis_active:
             self._replace_pending("已取消本次请求。")
-        self._worker = None
-        self._worker_thread = None
+        # urllib cannot stop an in-flight remote request. Keep its ownership until
+        # completed, so closing/reopening the dialog cannot multiply paid requests.
         self._analysis_active = False
         self._set_request_controls(True)
         self.status_label.setText("已取消本次请求。")

@@ -16,7 +16,8 @@ import numpy as np
 
 from waveform_sim.simulation.compare_scan_backend import (
     CHIRP_CONVENTION, PREFIX, ScanConfig, WaveformScanSimulator,
-    _frame_cluster_bootstrap_interval, _paired_frame_difference_interval,
+    RECEIVER_MODES as _RECEIVERS, WAVEFORMS as _WAVEFORMS,
+    _frame_cluster_histogram_interval, _paired_frame_difference_interval,
     validate_parameters,
 )
 
@@ -29,10 +30,6 @@ MATLAB_PURPLE = (126, 47, 142)
 LIGHT_PLOT_BACKGROUND = (250, 250, 250)
 AXIS_COLOR = (60, 60, 60)
 BORDER_COLOR = (225, 225, 225)
-
-_WAVEFORMS = ("OFDM", "OTFS", "AFDM")
-_RECEIVERS = ("full_mmse", "practical")
-
 
 def _integer(value, name, minimum=0):
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
@@ -90,14 +87,16 @@ def _simulator_config(config):
     return ScanConfig(afdm_c1=config["afdm_c1"], afdm_c2=config["afdm_c2"]).validated()
 
 
-def _new_counts():
+def _new_counts(keep_frame_samples=True):
     return {"bit_errors": 0, "total_bits": 0, "frames": 0, "frame_errors": 0,
             "evm_square_sum": 0.0, "csi_nmse_sum": 0.0,
             "pilot_overhead_fraction": 0.0, "receiver_coefficients_per_row_sum": 0,
             "receiver_complexity_proxy_sum": 0, "receiver_method": "not_run",
             "receiver_iterations_max": 0,
             "receiver_complexity_scope": "equalizer only; excludes waveform transforms, vector updates and CSI estimation",
-            "frame_error_counts": [], "frame_bit_counts": []}
+            "frame_error_counts": [] if keep_frame_samples else None,
+            "frame_bit_counts": [] if keep_frame_samples else None,
+            "frame_error_histogram": {}, "bits_per_frame": None}
 
 
 def _count_frame(counts, frame):
@@ -106,6 +105,9 @@ def _count_frame(counts, frame):
     evm = float(frame["evm_percent"])
     if errors > bits or not np.isfinite(evm) or evm < 0.0:
         raise ValueError("Invalid raw frame metrics")
+    if counts["bits_per_frame"] is not None and counts["bits_per_frame"] != bits:
+        raise ValueError("Information-bit budget changed during the comparison run")
+    counts["bits_per_frame"] = bits
     counts["bit_errors"] += errors
     counts["total_bits"] += bits
     counts["frames"] += 1
@@ -120,15 +122,19 @@ def _count_frame(counts, frame):
         counts["receiver_iterations_max"], int(frame.get("receiver_iterations_max", 0))
     )
     counts["receiver_complexity_scope"] = str(frame.get("receiver_complexity_scope", "unknown"))
-    counts["frame_error_counts"].append(errors)
-    counts["frame_bit_counts"].append(bits)
+    histogram = counts["frame_error_histogram"]
+    histogram[errors] = histogram.get(errors, 0) + 1
+    if counts["frame_error_counts"] is not None:
+        # Finite scan points retain joint frame ordering for paired intervals.
+        counts["frame_error_counts"].append(errors)
+        counts["frame_bit_counts"].append(bits)
 
 
 def _metrics(counts):
     bits = counts["total_bits"]
     frames = counts["frames"]
-    low, high, method = _frame_cluster_bootstrap_interval(
-        counts["frame_error_counts"], counts["frame_bit_counts"]
+    low, high, method = _frame_cluster_histogram_interval(
+        counts["frame_error_histogram"], counts["bits_per_frame"] or 1
     )
     return {
         "bit_errors": counts["bit_errors"], "total_bits": bits, "frames": frames,
@@ -261,7 +267,7 @@ class _PairedWaveformRunner:
         error = ""
         cancelled = False
         names = tuple(dict.fromkeys(config["waveforms"]))
-        counts = {name: _new_counts() for name in names}
+        counts = {name: _new_counts(keep_frame_samples=False) for name in names}
         histories = {name: {key: deque(maxlen=self.history_len) for key in ("t", "ber", "upper")} for name in names}
         started_at = time.monotonic()
         try:

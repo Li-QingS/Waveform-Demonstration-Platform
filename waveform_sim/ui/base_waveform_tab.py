@@ -1,11 +1,9 @@
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                              QGroupBox, QPushButton, QLabel,
-                             QDoubleSpinBox, QSplitter,
+                             QDoubleSpinBox, QComboBox, QFormLayout, QTableWidgetItem, QSplitter,
                              QGridLayout, QSizePolicy, QPlainTextEdit, QScrollArea)
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QTextCursor
-import threading
-import time
 import pyqtgraph as pg
 import numpy as np
 
@@ -78,8 +76,6 @@ class ElidedValueLabel(QLabel):
 
 
 class BaseWaveformTab(QWidget):
-    ber_snr_sweep_point = pyqtSignal(float, float)
-    ber_snr_sweep_finished = pyqtSignal(str)
     # 右侧图形不再固定死尺寸；下面的数值作为最小尺寸，窗口放大时自动扩展。
     SMALL_PLOT_WIDTH = 270
     SMALL_PLOT_HEIGHT = 175
@@ -87,15 +83,6 @@ class BaseWaveformTab(QWidget):
     WIDE_PLOT_HEIGHT = 230
     INFO_PANEL_WIDTH = 760
     INFO_PANEL_HEIGHT = 150
-    AUTO_BER_SNR_POINTS = [-5, 0, 5, 10, 15, 20, 25, 30]
-    # 自动 BER-Eb/N0 扫描使用独立后台仿真分支。
-    # 原先每个 Eb/N0 点只统计约 1.2 s，误码样本太少，曲线容易出现非单调尖峰。
-    # 这里改为：预热更久 + 多次重复 + 对数域合并，优先保证曲线规律性。
-    AUTO_BER_SNR_WARMUP_SEC = 1.5
-    AUTO_BER_SNR_MEASURE_SEC = 5.0
-    AUTO_BER_SNR_REPEATS = 2
-    AUTO_BER_SNR_SEED_BASE = 20260428
-    AUTO_BER_SNR_MONOTONIC_DISPLAY = True
 
     def __init__(self, waveform_name="Unknown"):
         super().__init__()
@@ -108,16 +95,9 @@ class BaseWaveformTab(QWidget):
         self.info_name_labels = {}
         self.status_text_label = None
         self._auto_ber_snr_active = False
-        self._ber_snr_auto_mode = True
         self._ber_snr_sweep_thread = None
-        self._ber_snr_sweep_stop = threading.Event()
-        self._auto_ber_snr_x = []
-        self._auto_ber_snr_y = []
-        self._auto_ber_snr_raw_y = []
         self._init_ui()
         self._init_plot_style()
-        self.ber_snr_sweep_point.connect(self._on_auto_ber_snr_point)
-        self.ber_snr_sweep_finished.connect(self._on_auto_ber_snr_finished)
 
     def _init_ui(self):
         """初始化通用布局：左侧控制栏，右侧绘图区。"""
@@ -230,8 +210,15 @@ class BaseWaveformTab(QWidget):
         btn_layout.addLayout(run_row)
         btn_layout.addLayout(scan_row)
 
-        self.btn_auto_ber_snr.clicked.connect(self._start_auto_ber_snr_sweep)
-        self.btn_stop_ber_snr.clicked.connect(self._stop_auto_ber_snr_sweep)
+        for button, handler_name in (
+            (self.btn_auto_ber_snr, "_start_auto_ber_snr_sweep"),
+            (self.btn_stop_ber_snr, "_stop_auto_ber_snr_sweep"),
+        ):
+            handler = getattr(self, handler_name, None)
+            if handler is None:
+                button.setEnabled(False)
+            else:
+                button.clicked.connect(handler)
         btn_group.setLayout(btn_layout)
         layout.addStretch(1)
 
@@ -442,29 +429,15 @@ class BaseWaveformTab(QWidget):
         pass
 
     def suspend_tasks(self):
-        """Stop work when leaving a page, keeping parameters and plotted data."""
-        self._tasks_suspended = True
-        self._stop_auto_ber_snr_sweep()
-        sweep = self._ber_snr_sweep_thread
-        if sweep is not None and sweep.is_alive() and sweep is not threading.current_thread():
-            sweep.join(timeout=1.7)
-        self._auto_ber_snr_active = False
-        self.btn_auto_ber_snr.setEnabled(True)
-        self.btn_stop_ber_snr.setEnabled(False)
-        for timer in self.findChildren(QTimer):
-            timer.stop()
-        timer = getattr(self, "update_timer", None)
-        if timer is not None:
-            timer.stop()
+        """Quiesce the shared view after page-owned numerical jobs are stopped."""
         backend = getattr(self, "tb", None)
         if backend is not None:
-            try:
-                backend.stop()
-            finally:
-                try:
-                    backend.wait(timeout=1.5)
-                finally:
-                    self.tb = None
+            backend.stop()
+            backend.wait(timeout=1.5)
+            self.tb = None
+        self._tasks_suspended = True
+        for timer in self.findChildren(QTimer):
+            timer.stop()
         if hasattr(self, "_set_ui_enabled"):
             self._set_ui_enabled(True)
         self.btn_start.setEnabled(True)
@@ -474,9 +447,15 @@ class BaseWaveformTab(QWidget):
     def resume_tasks(self):
         """Make a page ready for explicit restart; never restart simulation."""
         self._tasks_suspended = False
+        if hasattr(self, '_set_ui_enabled'):
+            self._set_ui_enabled(self.tb is None)
 
     def closeEvent(self, event):
-        self.suspend_tasks()
+        try:
+            self.suspend_tasks()
+        except Exception:
+            event.ignore()
+            return
         super().closeEvent(event)
 
     def update_plots(self, spectrum_data=None, constellation_data=None, ber_data=None, ber_snr_data=None):
@@ -494,220 +473,99 @@ class BaseWaveformTab(QWidget):
             self.ber_curve.setData(ber_data[0], ber_data[1])
 
         if ber_snr_data is not None and hasattr(self, "ber_snr_curve"):
-            if not getattr(self, "_ber_snr_auto_mode", False):
-                self.ber_snr_curve.setData(ber_snr_data[0], ber_snr_data[1])
-
-
-    def _start_auto_ber_snr_sweep(self):
-        """独立分支：自动扫描一组 Eb/N0 点并绘制 BER-Eb/N0，不依赖左侧 Eb/N0 手动调节。"""
-        if self._ber_snr_sweep_thread is not None and self._ber_snr_sweep_thread.is_alive():
-            return
-
-        self._auto_ber_snr_active = True
-        self._ber_snr_auto_mode = True
-        self._ber_snr_sweep_stop.clear()
-        self._auto_ber_snr_x = []
-        self._auto_ber_snr_y = []
-        self._auto_ber_snr_raw_y = []
-        if hasattr(self, "ber_snr_curve"):
-            self.ber_snr_curve.setData([], [])
-        if hasattr(self, "btn_auto_ber_snr"):
-            self.btn_auto_ber_snr.setEnabled(False)
-        if hasattr(self, "btn_stop_ber_snr"):
-            self.btn_stop_ber_snr.setEnabled(True)
-        if self.status_text_label is not None:
-            self.status_text_label.setText("正在自动扫描 BER-Eb/N0：该曲线由独立仿真分支生成，不再依赖左侧 Eb/N0 手动调节。")
-
-        self._ber_snr_sweep_thread = threading.Thread(
-            target=self._auto_ber_snr_sweep_worker,
-            daemon=True,
-        )
-        self._ber_snr_sweep_thread.start()
-
-    def _stop_auto_ber_snr_sweep(self):
-        self._ber_snr_sweep_stop.set()
-
-    def _auto_ber_snr_sweep_worker(self):
-        reason = "完成"
-        try:
-            for snr_db in self.AUTO_BER_SNR_POINTS:
-                if self._ber_snr_sweep_stop.is_set():
-                    reason = "已停止"
-                    break
-
-                repeat_values = []
-                repeat_total = int(max(1, self.AUTO_BER_SNR_REPEATS))
-                for repeat_idx in range(repeat_total):
-                    if self._ber_snr_sweep_stop.is_set():
-                        reason = "已停止"
-                        break
-
-                    tb = self._create_ber_snr_sweep_transceiver(float(snr_db))
-                    if tb is None:
-                        reason = "当前页面未实现自动扫描分支"
-                        break
-
-                    try:
-                        # 尽量让每个 Eb/N0 点使用相同的随机信道/比特/噪声序列集合，
-                        # 避免“15 dB 用好信道、20 dB 用坏信道”导致 BER-Eb/N0 曲线反常。
-                        self._prepare_ber_snr_sweep_transceiver(tb, repeat_idx)
-
-                        if hasattr(tb, "start"):
-                            tb.start()
-
-                        self._sleep_with_stop(self.AUTO_BER_SNR_WARMUP_SEC)
-                        if self._ber_snr_sweep_stop.is_set():
-                            reason = "已停止"
-                            break
-
-                        if hasattr(tb, "reset_ber_stats"):
-                            tb.reset_ber_stats()
-
-                        self._sleep_with_stop(self.AUTO_BER_SNR_MEASURE_SEC)
-                        ber = self._read_ber_snr_sweep_estimate(tb)
-                        if np.isfinite(ber):
-                            repeat_values.append(max(float(ber), 1e-12))
-                    finally:
-                        try:
-                            if hasattr(tb, "stop"):
-                                tb.stop()
-                            if hasattr(tb, "wait"):
-                                tb.wait(timeout=1.5)
-                        except Exception:
-                            pass
-
-                if reason != "完成":
-                    break
-
-                if repeat_values:
-                    # BER 是对数尺度指标，用 log-domain 合并比线性平均更稳，
-                    # 可以减少单次深衰落或零误码剪裁造成的尖峰。
-                    ber_combined = self._combine_ber_repeats(repeat_values)
-                else:
-                    ber_combined = 1.0
-
-                if not self._emit_sweep_signal("ber_snr_sweep_point", float(snr_db), max(float(ber_combined), 1e-12)):
-                    break
-        except Exception as exc:
-            reason = f"失败：{exc}"
-        finally:
-            self._emit_sweep_signal("ber_snr_sweep_finished", reason)
-
-    def _emit_sweep_signal(self, name, *args):
-        """A stopped page must not receive late results from its sweep."""
-        if self._tasks_suspended:
-            return False
-        try:
-            getattr(self, name).emit(*args)
-            return True
-        except RuntimeError:
-            self._ber_snr_sweep_stop.set()
-            return False
-
-    def _prepare_ber_snr_sweep_transceiver(self, tb, repeat_idx: int):
-        """为自动 BER-Eb/N0 扫描准备独立仿真器。
-
-        不新增后端接口，尽量通过现有属性实现：
-        - 每个 repeat 使用固定 seed；
-        - 不同 Eb/N0 点使用同一组 seed，降低随机信道差异导致的非单调波动；
-        - 重置 sample counter / channel state，保证每个点起点一致。
-        """
-        seed = int(self.AUTO_BER_SNR_SEED_BASE + int(repeat_idx))
-        try:
-            if hasattr(tb, "_rng"):
-                tb._rng = np.random.default_rng(seed)
-        except Exception:
-            pass
-        try:
-            if hasattr(tb, "_sample_counter"):
-                tb._sample_counter = 0
-        except Exception:
-            pass
-        try:
-            if hasattr(tb, "_channel_state"):
-                tb._channel_state = None
-        except Exception:
-            pass
-        try:
-            if hasattr(tb, "reset_ber_stats"):
-                tb.reset_ber_stats()
-        except Exception:
-            pass
+            self.ber_snr_curve.setData(ber_snr_data[0], ber_snr_data[1])
 
     @staticmethod
-    def _read_ber_snr_sweep_estimate(tb) -> float:
-        if hasattr(tb, "get_ber_estimate"):
-            return float(tb.get_ber_estimate())
-        if hasattr(tb, "get_ber_summary"):
-            summary = tb.get_ber_summary()
-            if "cumulative_ber" in summary:
-                return float(summary.get("cumulative_ber", 1.0))
-        if hasattr(tb, "get_last_metrics"):
-            metrics = tb.get_last_metrics()
-            if "ber" in metrics:
-                return float(metrics.get("ber", 1.0))
-        return 1.0
+    def _combo(items):
+        box = QComboBox()
+        for text, data in items:
+            box.addItem(text, data)
+        return box
 
     @staticmethod
-    def _combine_ber_repeats(values) -> float:
-        arr = np.asarray(values, dtype=np.float64)
-        arr = arr[np.isfinite(arr)]
-        if arr.size == 0:
-            return 1.0
-        arr = np.clip(arr, 1e-12, 1.0)
-        log_arr = np.log10(arr)
-        if log_arr.size >= 3:
-            return float(10.0 ** np.median(log_arr))
-        return float(10.0 ** np.mean(log_arr))
+    def _number(lo, hi, value, decimals=2, suffix=''):
+        spin = QDoubleSpinBox()
+        spin.setRange(lo, hi)
+        spin.setDecimals(decimals)
+        spin.setValue(value)
+        spin.setSuffix(suffix)
+        return spin
 
-    def _sleep_with_stop(self, seconds: float):
-        deadline = time.time() + max(0.0, float(seconds))
-        while time.time() < deadline and not self._ber_snr_sweep_stop.is_set():
-            time.sleep(0.05)
+    def _page(self, title):
+        content = QWidget()
+        form = QFormLayout(content)
+        form.setContentsMargins(8, 8, 8, 8)
+        form.setVerticalSpacing(7)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        self.parameter_tabs.addTab(scroll, title)
+        return form
 
-    def _on_auto_ber_snr_point(self, snr_db: float, ber: float):
-        if self._tasks_suspended:
+    def _style_plot(self, plot):
+        plot.setBackground((250, 250, 250))
+        plot.showGrid(x=True, y=True, alpha=.35)
+        for name in ('left', 'bottom'):
+            plot.getAxis(name).setPen(pg.mkPen(60, 60, 60))
+            plot.getAxis(name).setTextPen(pg.mkPen(60, 60, 60))
+        plot.getViewBox().setBorder(pg.mkPen(225, 225, 225))
+        plot.setMinimumSize(230, 165)
+
+    @staticmethod
+    def _upper_limit(errors, bits):
+        if bits <= 0:
+            return float('nan')
+        z = 1.95996398454; p = errors / bits
+        return (p + z*z/(2*bits) + z*np.sqrt(p*(1-p)/bits+z*z/(4*bits*bits))) / (1+z*z/bits)
+
+    def _on_stop_clicked(self):
+        return self._stop_live()
+
+    def _stop_live(self, strict=False):
+        backend = self.tb
+        if backend is not None:
+            try:
+                backend.stop()
+                backend.wait(timeout=1.5)
+            except Exception as exc:
+                self._set_ui_enabled(False)
+                self.update_info_panel(status_text=f'停止尚未完成：{exc}')
+                if strict:
+                    raise
+                return False
+            self._refresh_plots(force=True)
+            self.tb = None
+        self.update_timer.stop()
+        self._set_ui_enabled(True)
+        if backend is not None:
+            self.update_info_panel(metrics={'运行状态': '已停止（保留结果）'})
+        return True
+
+    def _on_study_point(self, token, point):
+        if token != self._study_token or self._tasks_suspended or not self._auto_ber_snr_active:
             return
-        self._auto_ber_snr_x.append(float(snr_db))
-        self._auto_ber_snr_raw_y.append(max(float(ber), 1e-12))
-        order = np.argsort(np.asarray(self._auto_ber_snr_x, dtype=np.float64))
-        x = np.asarray(self._auto_ber_snr_x, dtype=np.float64)[order]
-        raw_y = np.asarray(self._auto_ber_snr_raw_y, dtype=np.float64)[order]
-
-        if getattr(self, "AUTO_BER_SNR_MONOTONIC_DISPLAY", True):
-            # BER-Eb/N0 理论上应随 Eb/N0 增大而不升高。自动扫描仍保留 raw_y，
-            # 显示时只做单调包络，避免少量统计误差产生明显反常尖峰。
-            y = raw_y.copy()
-            for i in range(1, len(y)):
-                y[i] = min(y[i], y[i - 1])
-        else:
-            y = raw_y
-
-        self._auto_ber_snr_y = y.tolist()
-        if hasattr(self, "ber_snr_curve"):
-            self.ber_snr_curve.setData(x, y)
-        if self.status_text_label is not None:
-            self.status_text_label.setText(
-                f"BER-Eb/N0 自动扫描中：已完成 {len(x)} / {len(self.AUTO_BER_SNR_POINTS)} 个 Eb/N0 点。"
-                f"每点统计 {int(max(1, self.AUTO_BER_SNR_REPEATS))} 次，"
-                f"每次约 {self.AUTO_BER_SNR_MEASURE_SEC:.1f} s。"
-            )
-
-    def _on_auto_ber_snr_finished(self, reason: str):
-        if self._tasks_suspended:
-            return
-        self._auto_ber_snr_active = False
-        self._ber_snr_sweep_stop.clear()
-        if hasattr(self, "btn_auto_ber_snr"):
-            self.btn_auto_ber_snr.setEnabled(True)
-        if hasattr(self, "btn_stop_ber_snr"):
-            self.btn_stop_ber_snr.setEnabled(False)
-        if self.status_text_label is not None:
-            self.status_text_label.setText(
-                f"BER-Eb/N0 自动扫描{reason}。曲线由独立仿真分支生成；"
-                f"每个 Eb/N0 点采用更长统计时间和重复平均，左侧 Eb/N0 调试不会覆盖它。"
-            )
-
-    def _create_ber_snr_sweep_transceiver(self, snr_db: float):
-        """子类重写：返回一个只用于自动 BER-Eb/N0 扫描的独立仿真器。"""
-        return None
+        self._study_results.append(point)
+        scale = 1000. if self._study_axis == 'spacing' else 1.
+        x = np.array([p['axis_value']/scale for p in self._study_results])
+        for key in self._study_curves:
+            stats = [p['strategies'][key] for p in self._study_results]
+            y = np.array([s['ber'] for s in stats])
+            if np.any(y > 0):
+                self._study_curves[key].setData(x, np.where(y > 0, y, np.nan), connect='finite')
+            else:
+                self._study_curves[key].setData([], [])
+            zero = y == 0
+            self._study_zero_curves[key].setData(x[zero], np.array([s['ci_high'] for s in stats])[zero])
+            self._study_evm_curves[key].setData(x, [s.get('evm_percent', np.nan) for s in stats])
+        values = point['strategies']; current = values['training_ls']
+        row = self.result_table.rowCount(); self.result_table.insertRow(row)
+        for col, text in enumerate((f'{point["axis_value"]/scale:g}', f'{current["ber"]:.3g}',
+                f'{values["ideal"]["ber"]:.3g}', f'{values["uncompensated"]["ber"]:.3g}',
+                f'{current["bit_errors"]}/{current["total_bits"]}',
+                f'[{current["ci_low"]:.2g}, {current["ci_high"]:.2g}]', f'{current.get("evm_percent", np.nan):.2f}')):
+            item = QTableWidgetItem(text); item.setToolTip(text)
+            self.result_table.setItem(row, col, item)
+        self.study_progress.setText(f'已完成 {len(self._study_results)} / {len(self._study_values)} 点')

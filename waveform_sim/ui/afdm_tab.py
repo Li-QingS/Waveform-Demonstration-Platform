@@ -6,11 +6,11 @@ import threading
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt5.QtCore import Qt, QTimer, QRectF, pyqtSignal
+from PyQt5.QtCore import QTimer, QRectF, pyqtSignal
 from PyQt5.QtWidgets import (
-    QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+    QComboBox, QDoubleSpinBox, QFileDialog,
     QHeaderView, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
-    QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
+    QSpinBox, QTableWidget, QTabWidget,
     QVBoxLayout, QWidget, QSizePolicy,
 )
 
@@ -57,36 +57,6 @@ class AfdmTab(BaseWaveformTab):
         self._apply_preset(0)
         self._set_ui_enabled(True)
         self._update_afdm_info_panel(False)
-
-    @staticmethod
-    def _combo(items):
-        box = QComboBox()
-        for text, data in items:
-            box.addItem(text, data)
-        return box
-
-    @staticmethod
-    def _number(lo, hi, value, decimals=2, suffix=''):
-        spin = QDoubleSpinBox()
-        spin.setRange(lo, hi)
-        spin.setDecimals(decimals)
-        spin.setValue(value)
-        spin.setSuffix(suffix)
-        return spin
-
-    def _page(self, title):
-        content = QWidget()
-        form = QFormLayout(content)
-        form.setContentsMargins(8, 8, 8, 8)
-        form.setVerticalSpacing(7)
-        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
-        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setWidget(content)
-        self.parameter_tabs.addTab(scroll, title)
-        return form
 
     def _build_controls(self):
         self.param_group.hide()
@@ -205,15 +175,6 @@ class AfdmTab(BaseWaveformTab):
                        self.compensation_spin, self.cfo_spin, self.doppler_spin,
                        self.delay_scale_spin, self.cp_spin, self.c1_spin, self.c2_spin, self.seed_spin):
             widget.valueChanged.connect(lambda *_: self._update_afdm_info_panel(self.tb is not None))
-
-    def _style_plot(self, plot):
-        plot.setBackground((250, 250, 250))
-        plot.showGrid(x=True, y=True, alpha=.35)
-        for name in ('left', 'bottom'):
-            plot.getAxis(name).setPen(pg.mkPen(60, 60, 60))
-            plot.getAxis(name).setTextPen(pg.mkPen(60, 60, 60))
-        plot.getViewBox().setBorder(pg.mkPen(225, 225, 225))
-        plot.setMinimumSize(230, 165)
 
     def _build_plots(self):
         layout = self.plot_panel.layout()
@@ -401,53 +362,11 @@ class AfdmTab(BaseWaveformTab):
             self._set_ui_enabled(self.tb is None)
             self.update_info_panel(status_text=f'仿真未启动：{exc}')
 
-    def _on_stop_clicked(self):
-        return self._stop_live()
-
-    def _stop_live(self, strict=False):
-        backend = self.tb
-        if backend is not None:
-            try:
-                backend.stop()
-                backend.wait(timeout=1.5)
-            except Exception as exc:
-                self._set_ui_enabled(False)
-                self.update_info_panel(status_text=f'停止尚未完成：{exc}')
-                if strict:
-                    raise
-                return False
-            self._refresh_plots(force=True)
-            self.tb = None
-        self.update_timer.stop()
-        self._set_ui_enabled(True)
-        if backend is not None:
-            self.update_info_panel(metrics={'运行状态': '已停止（保留结果）'})
-        return True
-
     def suspend_tasks(self):
         """Navigation succeeds only after both workers have relinquished ownership."""
         self._stop_auto_ber_snr_sweep(strict=True)
         self._stop_live(strict=True)
         self._tasks_suspended = True
-
-    def resume_tasks(self):
-        self._tasks_suspended = False
-        self._set_ui_enabled(self.tb is None)
-
-    def closeEvent(self, event):
-        try:
-            self.suspend_tasks()
-        except Exception:
-            event.ignore()
-            return
-        event.accept()
-
-    @staticmethod
-    def _upper_limit(errors, bits):
-        if bits <= 0:
-            return float('nan')
-        z = 1.95996398454; p = errors / bits
-        return (p + z*z/(2*bits) + z*np.sqrt(p*(1-p)/bits+z*z/(4*bits*bits))) / (1+z*z/bits)
 
     def _refresh_plots(self, force=False):
         # A stopped experiment remains available for pre/post observation.
@@ -663,32 +582,6 @@ class AfdmTab(BaseWaveformTab):
             if was_running:
                 self.study_progress.setText(f'已停止 · 保留 {len(self._study_results)} 个完整点')
         return True
-
-    def _on_study_point(self, token, point):
-        if token != self._study_token or self._tasks_suspended or not self._auto_ber_snr_active:
-            return
-        self._study_results.append(point)
-        scale = 1000. if self._study_axis == 'spacing' else 1.
-        x = np.array([p['axis_value']/scale for p in self._study_results])
-        for key in COLORS:
-            stats = [p['strategies'][key] for p in self._study_results]
-            y = np.array([s['ber'] for s in stats])
-            if np.any(y > 0):
-                self._study_curves[key].setData(x, np.where(y > 0, y, np.nan), connect='finite')
-            else:
-                self._study_curves[key].setData([], [])
-            zero = y == 0
-            self._study_zero_curves[key].setData(x[zero], np.array([s['ci_high'] for s in stats])[zero])
-            self._study_evm_curves[key].setData(x, [s.get('evm_percent', np.nan) for s in stats])
-        values = point['strategies']; current = values['training_ls']
-        row = self.result_table.rowCount(); self.result_table.insertRow(row)
-        for col, text in enumerate((f'{point["axis_value"]/scale:g}', f'{current["ber"]:.3g}',
-                f'{values["ideal"]["ber"]:.3g}', f'{values["uncompensated"]["ber"]:.3g}',
-                f'{current["bit_errors"]}/{current["total_bits"]}',
-                f'[{current["ci_low"]:.2g}, {current["ci_high"]:.2g}]', f'{current.get("evm_percent", np.nan):.2f}')):
-            item = QTableWidgetItem(text); item.setToolTip(text)
-            self.result_table.setItem(row, col, item)
-        self.study_progress.setText(f'已完成 {len(self._study_results)} / {len(self._study_values)} 点')
 
     def _on_study_finished(self, token, message):
         if token != self._study_token or self._tasks_suspended:

@@ -44,6 +44,8 @@ from .fdidm_utils import alpha_ser_floor, copy_kwargs_with
 class FDIDMTab(BaseWaveformTab):
     """FDIDM soft-waveform simulation and adaptation page."""
 
+    STOP_WAIT_SECONDS = .05
+
     ser_snr_point = pyqtSignal(int, str, float, float, float, float)
     ser_snr_finished = pyqtSignal(int, str)
     search_finished = pyqtSignal(int, object)
@@ -86,6 +88,9 @@ class FDIDMTab(BaseWaveformTab):
             pass
 
         self.tb = None
+        self._live_stopping = False
+        self._refresh_stopping = False
+        self._refresh_pending = False
         self._best_alpha = None
         self._best_beta = None
         self._last_search_result = None
@@ -104,9 +109,6 @@ class FDIDMTab(BaseWaveformTab):
         self._search_stop = threading.Event()
         self._alpha_stop = threading.Event()
         self._snr_stop = threading.Event()
-        # Backward-compatible names used by older helper methods/buttons.
-        self._ser_snr_thread = None
-        self._ser_snr_stop = self._snr_stop
         self._search_active_token = None
         self._alpha_active_token = None
         self._snr_active_token = None
@@ -170,6 +172,9 @@ class FDIDMTab(BaseWaveformTab):
 
         self.update_timer = QTimer()
         self.update_timer.timeout.connect(self._refresh_plots)
+        self._stop_timer = QTimer(self)
+        self._stop_timer.setInterval(50)
+        self._stop_timer.timeout.connect(self._poll_stopping_tasks)
         self.ser_snr_point.connect(self._on_ser_snr_point)
         self.ser_snr_finished.connect(self._on_ser_snr_finished)
         self.search_finished.connect(self._on_search_finished)
@@ -449,17 +454,7 @@ class FDIDMTab(BaseWaveformTab):
     def _connect_fdidm_signals(self):
         self.btn_start.clicked.connect(self._on_start_clicked)
         self.btn_stop.clicked.connect(self._on_stop_clicked)
-        try:
-            self.btn_auto_ber_snr.clicked.disconnect()
-        except TypeError:
-            pass
-        try:
-            self.btn_stop_ber_snr.clicked.disconnect()
-        except TypeError:
-            pass
-        # 手动绘图按钮已隐藏；停止按钮只用于中断正在运行的自动刷新。
-        self.btn_auto_ber_snr.clicked.connect(lambda: self._schedule_auto_ser_snr("手动刷新"))
-        self.btn_stop_ber_snr.clicked.connect(self._stop_ser_snr_sweep)
+        # BaseWaveformTab connects the page-owned scan hooks once.
         self.btn_search_best.clicked.connect(lambda: self._schedule_auto_ser_snr("手动搜索"))
         self.btn_alpha_mc_once.clicked.connect(self._start_manual_alpha_mc_refresh)
         self.btn_apply_best.clicked.connect(self._apply_best_indices)
@@ -702,15 +697,13 @@ class FDIDMTab(BaseWaveformTab):
         return FDIDMTransceiver(**self._backend_kwargs(alpha=alpha, beta=beta, snr_db=snr_db))
 
     def _on_start_clicked(self):
-        self._on_stop_clicked()
+        if self._live_stopping or not self._on_stop_clicked():
+            return
         try:
             self.tb = self._new_backend()
             self.tb.start()
             if self.adaptive_controls.enable_check.isChecked():
-                try:
-                    self.tb.start_adaptive_tuning(**self.adaptive_controls.collect_config())
-                except Exception:
-                    pass
+                self.tb.start_adaptive_tuning(**self.adaptive_controls.collect_config())
             self.update_timer.start(250)
             self.btn_start.setEnabled(False)
             self.btn_stop.setEnabled(True)
@@ -718,25 +711,64 @@ class FDIDMTab(BaseWaveformTab):
             self._update_channel_plot()
             self._schedule_auto_ser_snr("开始仿真")
         except Exception as exc:
+            self._on_stop_clicked()
             self.update_info_panel(status_text=f"启动失败：{exc}")
-            import traceback; traceback.print_exc()
 
     def _on_stop_clicked(self):
         self.update_timer.stop()
-        if self.tb is not None:
+        backend = self.tb
+        if backend is not None:
             try:
-                self.tb.stop_adaptive_tuning()
-            except Exception:
-                pass
-            try:
-                self.tb.stop()
-                self.tb.wait(timeout=1.5)
-            except Exception:
-                pass
+                backend.stop()
+                backend.stop_adaptive_tuning(timeout=self.STOP_WAIT_SECONDS)
+                backend.wait(timeout=self.STOP_WAIT_SECONDS)
+                for name in ("_adaptive_metric_thread", "_adaptive_search_thread"):
+                    worker = getattr(backend, name, None)
+                    if worker is not None and worker.is_alive():
+                        raise TimeoutError("FDIDM 自适应任务尚未退出")
+            except Exception as exc:
+                self._live_stopping = True
+                self._stop_timer.start()
+                self.btn_start.setEnabled(False)
+                self.btn_stop.setEnabled(True)
+                self.update_info_panel(status_text=f"仿真正在停止，请稍候：{exc}")
+                return False
             self.tb = None
+        self._live_stopping = False
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self._update_info_panel(running=False)
+        return True
+
+    def _join_refresh_workers(self):
+        running = False
+        for name in ("_search_thread", "_alpha_thread", "_snr_thread"):
+            worker = getattr(self, name)
+            if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+                worker.join(timeout=self.STOP_WAIT_SECONDS)
+            if worker is not None and worker.is_alive():
+                running = True
+            else:
+                setattr(self, name, None)
+        self._refresh_stopping = running
+        if running:
+            self._stop_timer.start()
+        return not running
+
+    def _poll_stopping_tasks(self):
+        if self._live_stopping:
+            self._on_stop_clicked()
+        if self._refresh_stopping and self._join_refresh_workers():
+            pending = self._refresh_pending
+            self._refresh_pending = False
+            self.btn_auto_ber_snr.setEnabled(True)
+            self.btn_stop_ber_snr.setEnabled(False)
+            if pending and not self._tasks_suspended:
+                self._start_auto_ser_snr_refresh()
+            else:
+                self.update_info_panel(status_text="自动刷新已停止，保留已完成结果。")
+        if not self._live_stopping and not self._refresh_stopping:
+            self._stop_timer.stop()
 
     # ------------------------------------------------------------------
     # Adaptive process panel
@@ -916,13 +948,11 @@ class FDIDMTab(BaseWaveformTab):
         self._next_alpha_curve_mode_override = "mc"
         self._schedule_auto_ser_snr("手动Monte-Carlo α曲线")
 
-    def _start_theory_search(self):
-        # 兼容旧按钮；按钮已隐藏，实际刷新由 _schedule_auto_ser_snr 触发。
-        self._schedule_auto_ser_snr("手动请求")
+    def _start_auto_ber_snr_sweep(self):
+        self._schedule_auto_ser_snr("手动刷新")
 
-    def _start_ser_snr_sweep(self):
-        # 兼容旧按钮；按钮已隐藏，实际刷新由 _schedule_auto_ser_snr 触发。
-        self._schedule_auto_ser_snr("手动请求")
+    def _stop_auto_ber_snr_sweep(self):
+        return self._stop_ser_snr_sweep()
 
     def _set_all_refresh_stops(self):
         """Request every background refresh worker to stop."""
@@ -931,17 +961,24 @@ class FDIDMTab(BaseWaveformTab):
                 getattr(self, ev_name).set()
             except Exception:
                 pass
-        # Keep old attribute in sync for compatibility with existing calls.
-        try:
-            self._ser_snr_stop = self._snr_stop
-        except Exception:
-            pass
 
     def _start_auto_ser_snr_refresh(self):
         """Start a new automatic refresh using independent search/plot workers."""
         if self._tasks_suspended:
             self._refresh_on_resume = True
             return
+        # A new refresh supersedes the old one, but must not lose ownership of
+        # threads still executing numerical work. Coalesce edits into one retry.
+        self._set_all_refresh_stops()
+        if not self._join_refresh_workers():
+            self._auto_scan_token += 1
+            self._search_active_token = self._alpha_active_token = self._snr_active_token = None
+            self._refresh_pending = True
+            self.btn_auto_ber_snr.setEnabled(False)
+            self.btn_stop_ber_snr.setEnabled(True)
+            self.update_info_panel(status_text="正在结束上一轮计算，随后按最新参数刷新。")
+            return
+        self._refresh_pending = False
         try:
             base_kwargs = self._backend_kwargs()
             alpha_sweep_frames = int(self.alpha_mc_frames_spin.value())
@@ -954,11 +991,12 @@ class FDIDMTab(BaseWaveformTab):
         # Invalidate older workers.  Stale Qt signals are discarded by token.
         self._auto_scan_token += 1
         token = int(self._auto_scan_token)
+        self._refresh_context_by_token.clear()
+        self._alpha_ser_floor_by_token.clear()
         self._set_all_refresh_stops()
         self._search_stop = threading.Event()
         self._alpha_stop = threading.Event()
         self._snr_stop = threading.Event()
-        self._ser_snr_stop = self._snr_stop
 
         self._best_alpha = None
         self._best_beta = None
@@ -1019,7 +1057,14 @@ class FDIDMTab(BaseWaveformTab):
             args=(token, dict(base_kwargs), self._search_stop, str(self._auto_scan_reason)),
             daemon=True,
         )
-        self._search_thread.start()
+        try:
+            self._search_thread.start()
+        except Exception as exc:
+            self._search_thread = None
+            self._search_active_token = None
+            self.btn_auto_ber_snr.setEnabled(True)
+            self.btn_stop_ber_snr.setEnabled(False)
+            self.update_info_panel(status_text=f"自动刷新未启动：{exc}")
 
     def _search_worker(self, token: int, base_kwargs: dict, stop_event: threading.Event, reason: str):
         """Find the current-SNR optimum with the same practical benchmark used by plots.
@@ -1112,7 +1157,6 @@ class FDIDMTab(BaseWaveformTab):
             pass
         self._alpha_stop = threading.Event()
         self._snr_stop = threading.Event()
-        self._ser_snr_stop = self._snr_stop
         self._alpha_active_token = int(token)
         self._snr_active_token = int(token)
 
@@ -1139,8 +1183,12 @@ class FDIDMTab(BaseWaveformTab):
         # Start both workers back-to-back.  They use separate backend instances,
         # so the adaptive-process SNR plot no longer waits for the slow
         # left-bottom Monte-Carlo alpha sweep.
-        self._alpha_thread.start()
-        self._snr_thread.start()
+        try:
+            self._alpha_thread.start()
+            self._snr_thread.start()
+        except Exception as exc:
+            self._stop_ser_snr_sweep()
+            self.update_info_panel(status_text=f"绘图任务未启动：{exc}")
 
     def _alpha_ser_worker(self, token: int, base_kwargs: dict, stop_event: threading.Event,
                           alpha_sweep_frames: int, alpha_curve_mode: str, best_a: float, best_b: float):
@@ -1364,6 +1412,7 @@ class FDIDMTab(BaseWaveformTab):
             return False
 
     def _stop_ser_snr_sweep(self):
+        self._refresh_pending = False
         try:
             self._set_all_refresh_stops()
         except Exception:
@@ -1372,9 +1421,14 @@ class FDIDMTab(BaseWaveformTab):
         self._search_active_token = None
         self._alpha_active_token = None
         self._snr_active_token = None
-        self.btn_stop_ber_snr.setEnabled(False)
-        self.btn_auto_ber_snr.setEnabled(True)
-        self.update_info_panel(status_text="已停止当前自动刷新。后续参数更新会再次自动触发搜索、左下角α-SER与自适应过程页SER-SNR绘制。")
+        stopped = self._join_refresh_workers()
+        self.btn_stop_ber_snr.setEnabled(not stopped)
+        self.btn_auto_ber_snr.setEnabled(stopped)
+        self.update_info_panel(status_text=(
+            "已停止当前自动刷新。后续参数更新会再次自动触发搜索、左下角α-SER与自适应过程页SER-SNR绘制。"
+            if stopped else "正在停止当前自动刷新，请稍候。"
+        ))
+        return stopped
 
     def suspend_tasks(self):
         self._refresh_on_resume = (
@@ -1385,12 +1439,13 @@ class FDIDMTab(BaseWaveformTab):
             or self._snr_active_token is not None
             or self._last_search_result is None
         )
-        self._tasks_suspended = True
         self._initial_refresh_timer.stop()
         self._auto_refresh_timer.stop()
+        refresh_stopped = self._stop_ser_snr_sweep()
+        live_stopped = self._on_stop_clicked()
+        if not refresh_stopped or not live_stopped:
+            raise TimeoutError("FDIDM 任务正在停止，请稍后再离开页面")
         self.adaptive_timer.stop()
-        self._stop_ser_snr_sweep()
-        self._on_stop_clicked()
         super().suspend_tasks()
 
     def resume_tasks(self):
@@ -1413,7 +1468,6 @@ class FDIDMTab(BaseWaveformTab):
         self._best_beta = float(result["best_beta"])
         self.btn_apply_best.setEnabled(True)
         self.update_info_panel(status_text=self._format_search_text(result))
-        suffix = "显著" if result.get("significant", False) else "差异较弱"
         self._start_plot_workers_after_search(int(token), result)
 
     def _maybe_finish_auto_refresh(self, token: int, reason: str = "完成"):

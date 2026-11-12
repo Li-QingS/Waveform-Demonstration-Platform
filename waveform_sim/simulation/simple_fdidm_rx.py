@@ -367,7 +367,13 @@ class _LegacyFDIDMTransceiver(FDIDMSimAdaptiveMixin, threading.Thread):
         self._stop_event.set()
 
     def wait(self, timeout: Optional[float] = None):
+        if self.ident is None:
+            return
+        if self is threading.current_thread():
+            raise RuntimeError("FDIDM worker cannot join itself")
         self.join(timeout=timeout)
+        if self.is_alive():
+            raise TimeoutError("FDIDM 仿真线程尚未退出")
 
     def run(self):
         while not self._stop_event.is_set():
@@ -377,7 +383,7 @@ class _LegacyFDIDMTransceiver(FDIDMSimAdaptiveMixin, threading.Thread):
             # floods the time plot with points.
             delay = float(max(0.0, getattr(self.config, "demo_frame_interval_s", 0.02)))
             if delay > 0.0:
-                time.sleep(delay)
+                self._stop_event.wait(delay)
 
     def step(self):
         """单帧仿真（供统一引擎调用）。"""
@@ -794,10 +800,6 @@ class _LegacyFDIDMTransceiver(FDIDMSimAdaptiveMixin, threading.Thread):
             radial_projection=float(getattr(self.config, "doppler_radial_factor", 0.10)),
         )
 
-    def _velocity_doppler_hz(self) -> float:
-        """Backward-compatible name for the predictable common orbital shift."""
-        return self._absolute_doppler_shift_hz()
-
     def _residual_common_doppler_hz(self) -> float:
         return residual_common_cfo_hz(
             self._absolute_doppler_shift_hz(),
@@ -813,54 +815,6 @@ class _LegacyFDIDMTransceiver(FDIDMSimAdaptiveMixin, threading.Thread):
 
     def _channel_max_residual_doppler_hz(self) -> float:
         return float(abs(self._residual_common_doppler_hz()) + self._residual_doppler_spread_hz())
-
-    def _fractional_circular_delay(self, delay_samples: float) -> np.ndarray:
-        K = self.K
-        F = self._unitary_dft(K)
-        k = np.arange(K, dtype=np.float64)
-        phase = np.exp(-1j * 2.0 * np.pi * k * float(delay_samples) / K)
-        return F.conj().T @ (phase[:, None] * F)
-
-    def _integer_linear_delay(self, delay_samples: float) -> np.ndarray:
-        K = self.K
-        d0 = int(np.floor(delay_samples))
-        frac = float(delay_samples - d0)
-        D = np.zeros((K, K), dtype=np.complex128)
-        for q in range(K):
-            src0 = q - d0
-            src1 = q - d0 - 1
-            if 0 <= src0 < K:
-                D[q, src0] += 1.0 - frac
-            if frac > 1e-12 and 0 <= src1 < K:
-                D[q, src1] += frac
-        return D
-
-    def _build_time_channel_matrix(self):
-        K = self.K
-        fs = self.sample_rate
-        delays_s, gains_db = self._channel_profile()
-        gains_mag = 10.0 ** (gains_db / 20.0)
-        rng = np.random.default_rng(int(self.config.channel_seed) if self.config.random_channel else 12345)
-        phases = np.exp(1j * 2.0 * np.pi * rng.random(len(gains_mag))) if self.config.random_channel else np.ones(len(gains_mag), dtype=np.complex128)
-        gains = gains_mag * phases
-        gains /= np.sqrt(np.sum(np.abs(gains) ** 2) + 1e-15)
-        fd_list = sample_path_dopplers(
-            len(gains),
-            maximum_spread_hz=self._residual_doppler_spread_hz(),
-            common_residual_hz=self._residual_common_doppler_hz(),
-            rng=rng,
-            deterministic=not bool(self.config.random_channel),
-        )
-        t = np.arange(K, dtype=np.float64) / max(fs, 1e-12)
-        G = np.zeros((K, K), dtype=np.complex128)
-        path_table = []
-        for tau, h, fd in zip(delays_s, gains, fd_list):
-            delay_samples = float(tau * fs)
-            D = self._fractional_circular_delay(delay_samples) if self.config.circular_channel else self._integer_linear_delay(delay_samples)
-            Dop = np.diag(np.exp(1j * 2.0 * np.pi * float(fd) * (t - float(tau))))
-            G += h * (Dop @ D)
-            path_table.append((float(tau * 1e9), float(delay_samples), float(fd), float(np.abs(h))))
-        return G, path_table
 
     @staticmethod
     def _rect_cross_ambiguity(freq_hz: float, time_shift_s: float, symbol_T: float) -> complex:
@@ -1092,7 +1046,6 @@ class _LegacyFDIDMTransceiver(FDIDMSimAdaptiveMixin, threading.Thread):
                     gp_eff = gp * fast_gain_profile[int(pidx), int(n)]
                     for m in range(M):
                         row = row_base + m
-                        m_freq = m * df
                         for mp in range(M):
                             freq_shift = (m - mp) * df - nu
                             amb = self._rect_cross_ambiguity(freq_shift, time_shift, T)
@@ -1406,7 +1359,6 @@ class _LegacyFDIDMTransceiver(FDIDMSimAdaptiveMixin, threading.Thread):
 
             x_soft = self._decode(y, H, noise_var)
             hard_idx = self._nearest_symbol_indices(x_soft)
-            hard_symbols = self._constellation[hard_idx]
             hard_bits = self._bit_patterns[hard_idx].reshape(-1)
             bit_errors = int(np.count_nonzero(bits != hard_bits[: bits.size]))
             symbol_errors = int(np.count_nonzero(hard_idx != self._symbols_to_indices(x)))

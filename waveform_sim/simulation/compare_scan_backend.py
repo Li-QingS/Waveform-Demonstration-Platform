@@ -214,9 +214,75 @@ def _wilson(errors, bits, z=1.959963984540054):
             1.0 if errors == bits else min(1.0, center + radius))
 
 
-def _bootstrap_indices(frame_count: int, resamples: int = 2000, seed: int = 0):
+def _bootstrap_cluster_sums(observations, frequencies, resamples=2000, seed=0):
+    """Resample complete frames without materializing a resamples-by-frames grid.
+
+    Repeated frame outcomes are interchangeable in the empirical distribution.
+    Their bootstrap multiplicities have a multinomial distribution. Sequential
+    conditional binomial draws generate that same distribution while retaining
+    only one vector of draws and the accumulated sums. Columns of an observation
+    are always resampled together, including both sides of a paired experiment.
+    """
+    observations = np.asarray(observations, dtype=np.int64)
+    frequencies = np.asarray(frequencies, dtype=np.int64)
+    resamples = _integer(resamples, "resamples", 1)
     rng = np.random.default_rng(int(seed))
-    return rng.integers(0, int(frame_count), size=(int(resamples), int(frame_count)))
+    sums = np.zeros((resamples, observations.shape[1]), dtype=np.int64)
+    remaining_count = int(frequencies.sum())
+    remaining_draws = np.full(resamples, remaining_count, dtype=np.int64)
+    for observation, frequency in zip(observations[:-1], frequencies[:-1]):
+        frequency = int(frequency)
+        draws = rng.binomial(remaining_draws, frequency / remaining_count)
+        sums += draws[:, None] * observation
+        remaining_draws -= draws
+        remaining_count -= frequency
+    sums += remaining_draws[:, None] * observations[-1]
+    return sums
+
+
+def _frame_cluster_histogram_interval(
+    frame_error_histogram, frame_bits, resamples: int = 2000, seed: int = 0,
+    confidence: float = 0.95,
+):
+    """Exact empirical-frame bootstrap from a fixed-budget error histogram.
+
+    A live run fixes its information-bit budget before starting. Its histogram
+    therefore has at most frame_bits + 1 entries, regardless of run duration;
+    every observed frame is represented, without a moving window or truncation.
+    """
+    bits_per_frame = _integer(frame_bits, "frame_bits", 1)
+    items = sorted(frame_error_histogram.items())
+    for errors, frequency in items:
+        _integer(errors, "frame_errors")
+        _integer(frequency, "frame_frequency", 1)
+        if errors > bits_per_frame:
+            raise ValueError("per-frame error counts must satisfy 0 <= errors <= bits")
+    errors = np.asarray([errors for errors, _ in items], dtype=np.int64)
+    frequencies = np.asarray([frequency for _, frequency in items], dtype=np.int64)
+    bits = np.full(errors.size, bits_per_frame, dtype=np.int64)
+    return _frame_cluster_weighted_interval(errors, bits, frequencies, resamples, seed, confidence)
+
+
+def _frame_cluster_weighted_interval(errors, bits, frequencies, resamples, seed, confidence):
+    frame_count = int(frequencies.sum())
+    if not frame_count:
+        return 0.0, 1.0, "insufficient_frames_worst_case"
+    if not 0.0 < float(confidence) < 1.0:
+        raise ValueError("confidence must be between zero and one")
+    if not np.any(errors):
+        # With equal-sized frames, FER is a conservative upper bound on BER.
+        z = NormalDist().inv_cdf(0.5 + float(confidence) / 2.0)
+        upper = _wilson(0, frame_count, z=z)[1] if np.all(bits == bits[0]) else 1.0
+        return 0.0, float(upper), "zero_error_frame_fer_upper_bound"
+    if frame_count < 2:
+        return 0.0, 1.0, "insufficient_frames_worst_case"
+    sums = _bootstrap_cluster_sums(
+        np.column_stack((errors, bits)), frequencies, resamples, seed
+    )
+    estimates = sums[:, 0] / sums[:, 1]
+    tail = (1.0 - float(confidence)) / 2.0
+    low, high = np.quantile(estimates, [tail, 1.0 - tail])
+    return float(low), float(high), "frame_cluster_bootstrap"
 
 
 def _frame_cluster_bootstrap_interval(
@@ -232,26 +298,12 @@ def _frame_cluster_bootstrap_interval(
         return 0.0, 1.0, "insufficient_frames_worst_case"
     if np.any(bits <= 0) or np.any(errors < 0) or np.any(errors > bits):
         raise ValueError("per-frame error counts must satisfy 0 <= errors <= bits")
-    if not 0.0 < float(confidence) < 1.0:
-        raise ValueError("confidence must be between zero and one")
-    if not np.any(errors):
-        # With equal-sized frames, FER is a conservative upper bound on BER.
-        z = NormalDist().inv_cdf(0.5 + float(confidence) / 2.0)
-        upper = (
-            _wilson(0, int(errors.size), z=z)[1]
-            if np.all(bits == bits[0])
-            else 1.0
-        )
-        return 0.0, float(upper), "zero_error_frame_fer_upper_bound"
-    if errors.size < 2:
-        return 0.0, 1.0, "insufficient_frames_worst_case"
-    indices = _bootstrap_indices(errors.size, resamples=resamples, seed=seed)
-    sampled_errors = errors[indices].sum(axis=1)
-    sampled_bits = bits[indices].sum(axis=1)
-    estimates = sampled_errors / np.maximum(sampled_bits, 1)
-    tail = (1.0 - float(confidence)) / 2.0
-    low, high = np.quantile(estimates, [tail, 1.0 - tail])
-    return float(low), float(high), "frame_cluster_bootstrap"
+    observations, frequencies = np.unique(
+        np.column_stack((errors, bits)), axis=0, return_counts=True
+    )
+    return _frame_cluster_weighted_interval(
+        observations[:, 0], observations[:, 1], frequencies, resamples, seed, confidence
+    )
 
 
 def _paired_frame_difference_interval(
@@ -299,9 +351,12 @@ def _paired_frame_difference_interval(
             else "paired_frame_cluster_bootstrap_with_zero_error_fer_bounds"
         )
         return float(low_a - high_b), float(high_a - low_b), method
-    indices = _bootstrap_indices(errors_a.size, resamples=resamples, seed=seed)
-    ber_a = errors_a[indices].sum(axis=1) / bits_a[indices].sum(axis=1)
-    ber_b = errors_b[indices].sum(axis=1) / bits_b[indices].sum(axis=1)
+    observations, frequencies = np.unique(
+        np.column_stack(arrays), axis=0, return_counts=True
+    )
+    sums = _bootstrap_cluster_sums(observations, frequencies, resamples, seed)
+    ber_a = sums[:, 0] / sums[:, 1]
+    ber_b = sums[:, 2] / sums[:, 3]
     low, high = np.quantile(ber_a - ber_b, [0.025, 0.975])
     return float(low), float(high), "paired_frame_cluster_bootstrap"
 

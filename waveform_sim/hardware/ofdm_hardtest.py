@@ -110,6 +110,18 @@ class OfdmNtnChannel:
         if isinstance(settings["seed"], (float, np.floating)) and seed != settings["seed"]:
             raise ValueError("seed must be an integer")
 
+        orbital = absolute_doppler_shift_hz(carrier_frequency, velocity, radial_projection)
+        common_cfo = residual_common_cfo_hz(orbital, compensation) + residual_cfo
+        if bool(settings["enabled"]) and (not np.isfinite(common_cfo)
+                or abs(common_cfo) + spread >= sample_rate / 2.0):
+            raise ValueError(
+                "NTN 频移超出采样 Nyquist 范围：公共残余频偏绝对值与多普勒扩展之和"
+                "必须小于采样率的一半；请提高采样率或降低残余频偏/扩展。"
+            )
+
+        # Construct the seeded realization before committing channel settings.
+        # A rejected update must leave the current stream and history intact.
+        rng = np.random.default_rng(np.random.SeedSequence([seed, 3]))
         self.enabled = bool(settings["enabled"])
         self.profile = profile
         self.seed = seed
@@ -124,7 +136,6 @@ class OfdmNtnChannel:
         self.delay_scale = delay_scale
         self._profile = NTN_PROFILES[profile]
 
-        rng = np.random.default_rng(np.random.SeedSequence([seed, 3]))
         powers = 10.0 ** (np.asarray(self._profile.powers_db, dtype=np.float64) / 10.0)
         powers /= np.sum(powers)
         gains = []
@@ -136,8 +147,6 @@ class OfdmNtnChannel:
             gains.append(np.sqrt(power) * fading_gain)
         self._path_gains = np.asarray(gains, dtype=np.complex128)
         self._path_delays_s = np.asarray(self._profile.delays_ns, dtype=np.float64) * 1e-9 * delay_scale
-        orbital = absolute_doppler_shift_hz(carrier_frequency, velocity, radial_projection)
-        common_cfo = residual_common_cfo_hz(orbital, compensation) + residual_cfo
         self._path_dopplers_hz = sample_path_dopplers(
             self._profile.path_count, spread, common_cfo, rng,
         )

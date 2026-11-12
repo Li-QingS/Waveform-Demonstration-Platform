@@ -79,6 +79,7 @@ class FDIDMHardwareTestTab(QWidget):
         super().__init__()
         self.backend = None
         self.test_running = False
+        self._stop_failed = False
         self.last_status_error = ""
         self._evm_history = deque(maxlen=300)
         self._evm_index = 0
@@ -1148,10 +1149,12 @@ class FDIDMHardwareTestTab(QWidget):
             self._drain_debug_to_log()
             self._refresh_tx_plot_only()
         except Exception as e:
-            self.backend = None
             self._log(f"连接/配置失败: {type(e).__name__}: {e}")
 
     def _on_start_test_clicked(self):
+        if self._stop_failed:
+            self._log("上次停止尚未成功，请先重试停止 FDIDM 测试。")
+            return
         try:
             if self.backend is None:
                 self._create_backend()
@@ -1162,9 +1165,9 @@ class FDIDMHardwareTestTab(QWidget):
             self.decode_status_label.setText("解调状态：运行中，等待接收帧…")
             self._reset_runtime_curves()
             self.backend.start()
+            self.test_running = True
             initial_status = self.backend.get_status()
             self._log_frame_structure_warning(initial_status)
-            self.test_running = True
             self.btn_start_test.setEnabled(False)
             self.btn_stop_test.setEnabled(True)
             self._set_test_controls_enabled(False)
@@ -1173,17 +1176,7 @@ class FDIDMHardwareTestTab(QWidget):
             self._log("v35 测试已启动。")
             self._log(self._backend_summary())
         except Exception as e:
-            if self.backend is not None:
-                try:
-                    self.backend.stop()
-                    if hasattr(self.backend, "wait"):
-                        self.backend.wait()
-                except Exception:
-                    pass
-            self.test_running = False
-            self.btn_start_test.setEnabled(True)
-            self.btn_stop_test.setEnabled(False)
-            self.btn_connect.setEnabled(True)
+            self._on_stop_test_clicked(preserve_plots=True)
             self._log(f"开始测试失败: {type(e).__name__}: {e}")
 
     def _on_stop_test_clicked(self, _checked=False, *, preserve_plots=False, strict=False):
@@ -1200,11 +1193,20 @@ class FDIDMHardwareTestTab(QWidget):
                     self.backend.wait()
             except Exception as e:
                 self._log(f"停止后端时出错: {e}")
+                self._stop_failed = True
+                self.test_running = was_running
+                self.btn_start_test.setEnabled(False)
+                self.btn_stop_test.setEnabled(True)
+                self.btn_connect.setEnabled(False)
+                self._set_hw_controls_enabled(False)
+                self._set_test_controls_enabled(False)
+                self.decode_status_label.setText(f"解调状态：停止失败，后端仍保留，请重试停止：{e}")
+                if was_running:
+                    self.update_timer.start(100)
                 if strict:
-                    self.test_running = was_running
-                    if was_running:
-                        self.update_timer.start(100)
                     raise
+                return False
+        self._stop_failed = False
         self.btn_start_test.setEnabled(True)
         self.btn_stop_test.setEnabled(False)
         self.btn_connect.setEnabled(True)
@@ -1217,6 +1219,7 @@ class FDIDMHardwareTestTab(QWidget):
         self._update_observation_display()
         self.decode_status_label.setText("解调状态：已停止")
         self._log("停止 FDIDM 测试。")
+        return True
 
     def suspend_tasks(self):
         """Stop pending work and release UHD without erasing the last result."""
@@ -1890,8 +1893,12 @@ class FDIDMHardwareTestTab(QWidget):
         return self._current_data(self.rx_plot_combo, "raw")
 
     def _create_backend(self):
+        if self.backend is not None:
+            self._on_stop_test_clicked(preserve_plots=True, strict=True)
+            self.backend = None
         self._last_debug_seq = 0
         self.backend = FDIDMHardwareTest(**self._backend_kwargs(self.tx_text_edit.toPlainText()))
+        self._stop_failed = False
         self._ai_backend_log_snapshot = ""
 
     def _backend_kwargs(self, tx_text: str):
@@ -2003,15 +2010,8 @@ class FDIDMHardwareTestTab(QWidget):
             self._drain_debug_to_log()
         except Exception as e:
             self._log(f"应用参数失败: {type(e).__name__}: {e}")
-            self.test_running = False
-            try:
-                self.backend.stop()
-                if hasattr(self.backend, "wait"):
-                    self.backend.wait()
-            except Exception:
-                pass
-            self.btn_start_test.setEnabled(True)
-            self.btn_stop_test.setEnabled(False)
+            self.test_running = was_running
+            self._on_stop_test_clicked(preserve_plots=True)
         finally:
             self._applying_params = False
             if self._pending_apply:

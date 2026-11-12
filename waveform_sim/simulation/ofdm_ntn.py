@@ -183,7 +183,12 @@ def _linear_fractional_path(grid: np.ndarray, delay: float, cp_len: int, guard: 
     return output
 
 
-def simulate_frame(config: OfdmNtnConfig, frame_index: int = 0) -> dict:
+def _check_cancel(stop_event):
+    if stop_event is not None and stop_event.is_set():
+        raise InterruptedError("OFDM NTN experiment cancelled")
+
+
+def simulate_frame(config: OfdmNtnConfig, frame_index: int = 0, stop_event=None) -> dict:
     """Simulate one deterministic frame with genuine Gray-QAM bit decisions.
 
     Eb is the energy of the complete transmitted burst (pilots and CP
@@ -191,6 +196,7 @@ def simulate_frame(config: OfdmNtnConfig, frame_index: int = 0) -> dict:
     absent from this noise calculation.  Ideal CSI is only the main diagonal
     of the physical channel; it does not undo ICI or ISI with an oracle.
     """
+    _check_cancel(stop_event)
     cfg = config.validated()
     if not isinstance(frame_index, (int, np.integer)) or isinstance(frame_index, (bool, np.bool_)) or frame_index < 0:
         raise ValueError("frame_index must be a non-negative integer")
@@ -211,6 +217,7 @@ def simulate_frame(config: OfdmNtnConfig, frame_index: int = 0) -> dict:
     grid[:, active[pilots] % n] = pilot_values
     guard = cp
     length = info["frame_samples"]
+    _check_cancel(stop_event)
     tx_samples = _linear_fractional_path(grid, 0.0, cp, guard, length)
     delays_s, gains, dopplers = _path_realization(cfg)
     delays = delays_s * info["sample_rate_hz"]
@@ -219,6 +226,7 @@ def simulate_frame(config: OfdmNtnConfig, frame_index: int = 0) -> dict:
     rx_clean = np.zeros(length, dtype=np.complex128)
     true_channel = np.zeros((count, active.size), dtype=np.complex128)
     for delay, gain, doppler in zip(delays, gains, dopplers):
+        _check_cancel(stop_event)
         frequency = float(doppler + residual)
         phase = np.exp(2j * np.pi * frequency * times)
         rx_clean += gain * phase * _linear_fractional_path(grid, float(delay), cp, guard, length)
@@ -232,6 +240,7 @@ def simulate_frame(config: OfdmNtnConfig, frame_index: int = 0) -> dict:
         diagonal_phase = np.mean(phase_useful * own_symbol[None, :], axis=1)
         true_channel += gain * diagonal_phase[:, None] * np.exp(-2j * np.pi * active[None, :] * delay / n)
 
+    _check_cancel(stop_event)
     tx_energy = float(np.vdot(tx_samples, tx_samples).real)
     noise_variance = tx_energy / (tx_bits.size * 10.0 ** (cfg.ebn0_db / 10.0))
     unit_noise = (noise_rng.standard_normal(length) + 1j * noise_rng.standard_normal(length)) / math.sqrt(2.0)
@@ -239,6 +248,7 @@ def simulate_frame(config: OfdmNtnConfig, frame_index: int = 0) -> dict:
     rx_samples = rx_clean + noise
     useful_indices = (guard + np.arange(count)[:, None] * (n + cp) + cp + np.arange(n)[None, :])
     received_grid = np.fft.fft(rx_samples[useful_indices], axis=1, norm="ortho")
+    _check_cancel(stop_event)
     received_active = received_grid[:, active % n]
     if cfg.estimator == "ideal":
         estimate = true_channel.copy()
@@ -260,6 +270,7 @@ def simulate_frame(config: OfdmNtnConfig, frame_index: int = 0) -> dict:
     error_energy = float(np.sum(np.abs(rx_symbols - reference) ** 2))
     channel_energy = float(np.sum(np.abs(true_channel) ** 2))
     channel_nmse = float(np.sum(np.abs(estimate - true_channel) ** 2) / max(channel_energy, 1e-30))
+    _check_cancel(stop_event)
     return {
         "frame_index": int(frame_index), "frame_time_s": float(int(frame_index) * info["frame_duration_s"]),
         "bit_errors": bit_errors, "total_bits": int(tx_bits.size),
@@ -330,7 +341,13 @@ def run_study(config: OfdmNtnConfig, axis: str, values: Iterable[float], frames:
             for name, variant in variants.items():
                 if stopped():
                     break
-                frame_results[name] = simulate_frame(variant, frame)
+                try:
+                    if stop_event is None:
+                        frame_results[name] = simulate_frame(variant, frame)
+                    else:
+                        frame_results[name] = simulate_frame(variant, frame, stop_event=stop_event)
+                except InterruptedError:
+                    break
             if len(frame_results) != len(variants):
                 break
             for name, result in frame_results.items():

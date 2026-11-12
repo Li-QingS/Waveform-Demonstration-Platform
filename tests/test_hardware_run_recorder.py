@@ -1,5 +1,6 @@
 import csv
 import json
+import pytest
 
 from waveform_sim.core.config import ExperimentConfig, WaveformConfig
 from waveform_sim.service.hardware_run_recorder import HardwareRunRecorder
@@ -75,3 +76,28 @@ def test_recorder_skips_empty_frame_zero_and_marks_polling_frame_gaps(tmp_path):
     assert [row["frame_id"] for row in rows] == ["2", "5"]
     assert [row["recording_type"] for row in rows] == ["polling_snapshot"] * 2
     assert [row["skipped_frames_since_last"] for row in rows] == ["1", "2"]
+
+
+def test_failed_metric_write_does_not_discard_the_frame_on_retry(tmp_path, monkeypatch):
+    recorder = HardwareRunRecorder(ExperimentConfig(runs_dir=str(tmp_path)))
+    run_id = recorder.start()
+    original_write = recorder.service.log_metrics
+    writes = []
+
+    def fail_first_write(metrics):
+        writes.append(True)
+        if len(writes) == 1:
+            raise OSError("temporary metric write failure")
+        original_write(metrics)
+
+    monkeypatch.setattr(recorder.service, "log_metrics", fail_first_write)
+    status = {"frame_id": 3, "bits_total": 300, "bit_errors": 1}
+    with pytest.raises(OSError, match="temporary"):
+        recorder.record_status(status)
+    assert recorder.record_status(status) is True
+    assert recorder.record_status(status) is False
+    recorder.finish()
+    with (tmp_path / run_id / "metrics.csv").open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 1 and rows[0]["frame_id"] == "3"
+    assert rows[0]["skipped_frames_since_last"] == "2"

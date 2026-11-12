@@ -229,7 +229,7 @@ def test_cancellation_during_a_receiver_variant_discards_the_unmatched_frame(mon
     calls = []
     original = ofdm_ntn.simulate_frame
 
-    def stop_after_first_variant(config, frame_index=0):
+    def stop_after_first_variant(config, frame_index=0, stop_event=None):
         calls.append(frame_index)
         result = original(config, frame_index=frame_index)
         stop.set()
@@ -241,6 +241,56 @@ def test_cancellation_during_a_receiver_variant_discards_the_unmatched_frame(mon
                        stop_event=stop, on_point=callbacks.append)
     assert calls == [0]
     assert result == [] and callbacks == []
+
+
+def test_unset_cancellation_event_preserves_deterministic_numerical_frame():
+    config = awgn_config(profile="NTN-TDLA100-200")
+    expected = simulate_frame(config, 3)
+    actual = simulate_frame(config, 3, stop_event=threading.Event())
+    assert actual.keys() == expected.keys()
+    for key, value in expected.items():
+        if isinstance(value, np.ndarray):
+            np.testing.assert_array_equal(actual[key], value)
+        else:
+            assert actual[key] == value
+
+
+def test_frame_cancellation_before_start_skips_modulation(monkeypatch):
+    stop = threading.Event()
+    stop.set()
+
+    def unexpected_modulation(*_args):
+        pytest.fail("A cancelled frame must not begin modulation")
+
+    monkeypatch.setattr(ofdm_ntn, "qam_modulate", unexpected_modulation)
+    with pytest.raises(InterruptedError, match="cancelled"):
+        simulate_frame(awgn_config(), stop_event=stop)
+
+
+@pytest.mark.parametrize("study", [False, True], ids=["frame", "study"])
+def test_cancellation_during_path_processing_skips_remaining_paths(monkeypatch, study):
+    stop = threading.Event()
+    original = ofdm_ntn._linear_fractional_path
+    calls = []
+
+    def cancel_after_first_channel_path(*args):
+        calls.append(True)
+        result = original(*args)
+        if len(calls) == 2:  # First call generates TX; second processes one path.
+            stop.set()
+        return result
+
+    monkeypatch.setattr(ofdm_ntn, "_linear_fractional_path", cancel_after_first_channel_path)
+    config = awgn_config(profile="NTN-TDLA100-200")
+    if study:
+        callbacks = []
+        assert run_study(config, "ebn0", [0.0], frames=3, stop_event=stop,
+                         on_point=callbacks.append) == []
+        assert callbacks == []
+    else:
+        with pytest.raises(InterruptedError, match="cancelled"):
+            simulate_frame(config, stop_event=stop)
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("axis,values", [

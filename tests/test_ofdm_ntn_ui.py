@@ -18,8 +18,10 @@ from PyQt5.QtWidgets import QApplication
 
 from waveform_sim.simulation.ofdm_ntn import run_study
 from waveform_sim.ui import ofdm_tab
+from waveform_sim.ui import ofdm_ntn_workers
 from waveform_sim.ui.main_window import MainWindow
 from waveform_sim.ui.ofdm_tab import OfdmTab
+from waveform_sim.ui.ofdm_ntn_workers import OfdmNtnRunner
 
 
 @pytest.fixture(scope="module")
@@ -217,3 +219,143 @@ def test_invalid_scan_values_show_feedback_without_starting_worker(tab, monkeypa
     assert notices
     assert calls == [] and tab._ber_snr_sweep_thread is None
     assert not tab._auto_ber_snr_active
+
+
+def test_runner_retains_thread_when_wait_times_out_and_refuses_second_start(tab, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_frame(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(2.0)
+        return {}
+
+    monkeypatch.setattr(ofdm_ntn_workers, "simulate_frame", slow_frame)
+    runner = OfdmNtnRunner(tab._collect_config())
+    runner.start()
+    try:
+        assert entered.wait(1.0)
+        with pytest.raises(RuntimeError, match="only be started once"):
+            runner.start()
+        runner.stop()
+        with pytest.raises(TimeoutError, match="OFDM"):
+            runner.wait(timeout=0.01)
+        assert runner._thread.is_alive()
+    finally:
+        release.set()
+        runner.wait(timeout=1.0)
+    assert runner.snapshot() == {}  # A cancelled frame must not be published.
+
+
+def test_live_stop_renders_last_published_frame_before_releasing_runner(tab):
+    configure_awgn(tab)
+    tab._on_start_clicked()
+    runner = tab.tb
+    wait_until(lambda: runner.snapshot().get("frames", 0) >= 2)
+    tab._on_stop_clicked()
+    assert tab.tb is None and not runner._thread.is_alive()
+    assert tab._last_frame == runner.snapshot()["frames"]
+    assert tab.spectrum_curve.yData is not None
+    assert tab._last_live_snapshot["frames"] == runner.snapshot()["frames"]
+    assert tab._last_live_snapshot["rx_samples"] is runner.snapshot()["rx_samples"]
+    frozen_config = tab._live_config
+    tab.snr_spin.setValue(25.0)
+    tab._refresh_plots(force=True)
+    assert tab._live_config is frozen_config and frozen_config.ebn0_db != 25.0
+    assert tab.metric_value_labels["运行状态"].text() == "已停止（保留结果）"
+
+
+def test_slow_live_stop_keeps_ownership_blocks_navigation_and_finishes_asynchronously(
+    platform, monkeypatch
+):
+    page = platform.simulation_workspace.pages[1]
+    entered, release = threading.Event(), threading.Event()
+    calls, warnings = [], []
+
+    def slow_frame(*_args, **_kwargs):
+        calls.append(True)
+        entered.set()
+        assert release.wait(2.0)
+        return {}
+
+    monkeypatch.setattr(ofdm_ntn_workers, "simulate_frame", slow_frame)
+    monkeypatch.setattr(
+        "waveform_sim.ui.main_window.QMessageBox.warning", lambda *_args: warnings.append(True)
+    )
+    page._on_start_clicked()
+    runner = page.tb
+    try:
+        assert entered.wait(1.0)
+        started = time.monotonic()
+        assert page._on_stop_clicked() is False
+        assert time.monotonic() - started < 0.5
+        assert page.tb is runner and runner._thread.is_alive()
+        assert page._stop_timer.isActive()
+        assert not page.btn_start.isEnabled() and not page.btn_auto_ber_snr.isEnabled()
+        assert "正在停止" in page.metric_value_labels["运行状态"].text()
+        page._on_start_clicked()
+        page._start_auto_ber_snr_sweep()
+        assert page.tb is runner and calls == [True]
+
+        platform.show_home()
+        assert platform.current_mode == "simulation" and warnings
+        assert page.tb is runner and not page._tasks_suspended
+        assert page.close() is False  # Closing cannot discard the running worker either.
+    finally:
+        release.set()
+    wait_until(lambda: page.tb is None)
+    assert not runner._thread.is_alive() and not page._stop_timer.isActive()
+    assert page.btn_start.isEnabled() and not page.btn_stop.isEnabled()
+    assert "停止尚未完成" not in page.status_text_label.text()
+    platform.show_home()
+    assert platform.current_mode is None
+
+
+def test_slow_study_stop_keeps_ownership_until_exit_and_rejects_late_results(
+    platform, monkeypatch
+):
+    page = platform.simulation_workspace.pages[1]
+    entered, release = threading.Event(), threading.Event()
+    calls, warnings = [], []
+
+    def slow_study(config, axis, values, frames, stop_event=None, on_point=None):
+        calls.append(True)
+        entered.set()
+        assert release.wait(2.0)
+        assert stop_event.is_set()
+        on_point({"late": True})  # Must be rejected before touching plot data.
+        return []
+
+    monkeypatch.setattr(ofdm_tab, "run_study", slow_study)
+    monkeypatch.setattr(
+        "waveform_sim.ui.main_window.QMessageBox.warning", lambda *_args: warnings.append(True)
+    )
+    page._start_auto_ber_snr_sweep()
+    worker = page._ber_snr_sweep_thread
+    token = page._study_token
+    try:
+        assert entered.wait(1.0)
+        started = time.monotonic()
+        assert page._stop_auto_ber_snr_sweep() is False
+        assert time.monotonic() - started < 0.5
+        assert page._ber_snr_sweep_thread is worker and worker.is_alive()
+        assert page._auto_ber_snr_active and page._study_stopping
+        assert page._study_stop.is_set() and page._stop_timer.isActive()
+        assert not page.btn_start.isEnabled() and not page.btn_auto_ber_snr.isEnabled()
+        page._on_start_clicked()
+        page._start_auto_ber_snr_sweep()
+        assert calls == [True] and page.tb is None
+
+        platform.show_home()
+        assert platform.current_mode == "simulation" and warnings
+        assert page._ber_snr_sweep_thread is worker and not page._tasks_suspended
+    finally:
+        release.set()
+    wait_until(lambda: not page._auto_ber_snr_active)
+    assert not worker.is_alive() and page._ber_snr_sweep_thread is None
+    assert not page._study_stopping and not page._stop_timer.isActive()
+    assert page.btn_start.isEnabled() and not page.btn_stop_ber_snr.isEnabled()
+    page._on_study_point(token, {"late": True})
+    assert page._study_results == [] and page.result_table.rowCount() == 0
+    assert "已停止" in page.study_progress.text()
+    platform.show_home()
+    assert platform.current_mode is None

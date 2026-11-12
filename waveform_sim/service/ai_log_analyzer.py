@@ -95,6 +95,18 @@ def _validated_connection(config: DeepSeekConfig) -> tuple[str, str]:
     return api_key, _valid_base_url(config.base_url)
 
 
+class _NoApiRedirectHandler(urllib_request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Authenticated POSTs must reach exactly the configured endpoint. Even
+        # same-origin redirects may change POST to GET and discard the evidence.
+        fp.close()
+        raise urllib_error.URLError("API 接口发生重定向，请将 API 地址改为最终接口地址")
+
+
+_RESPONSE_BYTE_LIMIT = 2 * 1024 * 1024
+_ERROR_BYTE_LIMIT = 4096
+
+
 def _send_chat_completion(
     config: DeepSeekConfig,
     messages: Sequence[Mapping[str, str]],
@@ -125,16 +137,23 @@ def _send_chat_completion(
         },
         method="POST",
     )
-    open_fn = urllib_request.urlopen if opener is None else opener
+    open_fn = urllib_request.build_opener(_NoApiRedirectHandler()).open if opener is None else opener
     try:
         with open_fn(request, timeout=config.timeout_s) as response:
-            raw = response.read()
+            raw = response.read(_RESPONSE_BYTE_LIMIT + 1)
+            if len(raw) > _RESPONSE_BYTE_LIMIT:
+                raise RuntimeError("DeepSeek 响应过大，请缩短模型输出后重试")
     except urllib_error.HTTPError as exc:
         detail = ""
         try:
-            detail = exc.read().decode("utf-8", errors="replace").strip()
+            raw_detail = exc.read(_ERROR_BYTE_LIMIT + 1)
+            # Discard oversized bodies rather than displaying a truncated secret.
+            if len(raw_detail) <= _ERROR_BYTE_LIMIT:
+                detail = raw_detail.decode("utf-8", errors="replace").strip()
         except Exception:
             pass
+        finally:
+            exc.close()
         detail = _redact(detail, api_key)[:300]
         suffix = f": {detail}" if detail else ""
         raise RuntimeError(f"DeepSeek HTTP {exc.code}{suffix}") from exc
@@ -288,8 +307,6 @@ def _history_messages(history: Sequence[Mapping[str, str]], api_key: str) -> lis
         else:
             del accepted[0]
 
-    if accepted and len(accepted[0]["content"]) > _CHAT_HISTORY_CHAR_LIMIT:
-        accepted[0]["content"] = accepted[0]["content"][-_CHAT_HISTORY_CHAR_LIMIT:]
     return accepted
 
 

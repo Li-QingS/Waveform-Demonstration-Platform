@@ -82,6 +82,53 @@ def test_ntn_channel_rejects_unknown_profiles_and_nonfinite_parameters():
         _channel(doppler_spread_hz=float("nan"))
 
 
+@pytest.mark.parametrize("changes", [
+    {"residual_cfo_hz": 100_000.0},
+    {"residual_cfo_hz": -50_000.0},
+    {"residual_cfo_hz": 49_900.0, "doppler_spread_hz": 100.0},
+    {"carrier_frequency_hz": 20e9, "velocity_kmh": 28_080.0,
+     "radial_projection": 1.0, "compensation_ratio": 0.0},
+])
+def test_enabled_channel_rejects_aliased_common_and_path_frequency_ranges(changes):
+    with pytest.raises(ValueError, match="Nyquist|采样"):
+        _channel(sample_rate_hz=100_000.0, **changes)
+
+
+def test_rejected_channel_update_preserves_current_realization_and_history():
+    channel = _channel(sample_rate_hz=100_000.0)
+    reference = _channel(sample_rate_hz=100_000.0)
+    samples = np.exp(1j * np.arange(32) * 0.037).astype(np.complex64)
+    channel.process(samples)
+    reference.process(samples)
+    settings = dict(channel.settings)
+    with pytest.raises(ValueError, match="Nyquist|采样"):
+        channel.configure(residual_cfo_hz=100_000.0)
+    assert channel.settings == settings
+    assert channel.residual_cfo_hz == settings["residual_cfo_hz"]
+    assert channel.sample_index == reference.sample_index
+    np.testing.assert_array_equal(channel.process(samples), reference.process(samples))
+
+
+def test_disabled_channel_keeps_passthrough_for_frequency_settings_outside_nyquist():
+    samples = np.ones(32, dtype=np.complex64)
+    channel = _channel(sample_rate_hz=100_000.0, enabled=False, residual_cfo_hz=100_000.0)
+    np.testing.assert_array_equal(channel.process(samples), samples)
+    with pytest.raises(ValueError, match="Nyquist"):
+        channel.configure(enabled=True)
+    assert channel.enabled is False
+
+
+def test_invalid_ntn_frequency_is_rejected_before_runtime_or_radio_creation(monkeypatch):
+    def unexpected_runtime(_self):
+        pytest.fail("Invalid channel settings must be rejected before loading radio runtime")
+
+    monkeypatch.setattr(ofdm_hardtest._LegacyOfdmHardwareTx, "_import_runtime", unexpected_runtime)
+    with pytest.raises(ValueError, match="Nyquist"):
+        ofdm_hardtest.OfdmHardwareTx(
+            samp_rate=100_000.0, ntn_enabled=True, ntn_residual_cfo_hz=100_000.0
+        )
+
+
 def test_decoder_returns_integer_bit_error_count_and_denominator():
     backend = object.__new__(ofdm_hardtest._LegacyOfdmHardwareTx)
     backend.mod_order = "QPSK"
