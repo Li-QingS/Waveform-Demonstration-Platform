@@ -707,9 +707,10 @@ def test_fdidm_tab_adaptive_panel_smoke():
     tab = FDIDMTab()
     tab._search_worker = lambda *args, **kwargs: None
     try:
-        assert tab.plot_tabs.count() == 2
+        assert tab.plot_tabs.count() == 3
         assert tab.plot_tabs.tabText(0) == "仿真图"
         assert tab.plot_tabs.tabText(1) == "自适应过程"
+        assert tab.plot_tabs.widget(2) is tab.dynamic_ntn_panel
         assert tab.adaptive_controls is not None
         assert tab.adaptive_plots is not None
         tab._on_start_clicked()

@@ -7,19 +7,28 @@ from typing import Any, Dict, List
 import numpy as np
 import pyqtgraph as pg
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtGui import QFont
+from PyQt5.QtGui import QFont, QTextDocument
 from PyQt5.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
+    QDialog,
+    QDialogButtonBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
+
+from .base_waveform_tab import InfoDetailButton
 
 MATLAB_BLUE = (0, 114, 189)
 MATLAB_ORANGE = (217, 83, 25)
@@ -205,21 +214,104 @@ class AdaptiveProcessPlots(QWidget):
         self._snr_data: Dict[str, Dict[float, tuple]] = {}
         self._fdidm_labels: Dict[float, Any] = {}
 
-        self.link_state_label = QLabel("实时链路状态：等待仿真数据")
-        self.link_state_label.setWordWrap(True)
+        # Keep the displayed-state interfaces for callers and AI snapshots,
+        # without reserving a growing text area beneath the research plot.
+        self.link_state_label = QLabel("实时链路状态：等待仿真数据", self)
         self.link_state_label.setTextFormat(Qt.RichText)
-        self.link_state_label.setStyleSheet("color:#333333;")
-
+        self.link_state_label.hide()
         self.narration_label = QLabel(
-            "演示说明：快速层逐帧跟踪，慢速层基于CSI窗口进行稳定判决与参数切换。"
+            "演示说明：快速层逐帧跟踪，慢速层基于CSI窗口进行稳定判决与参数切换。", self
         )
-        self.narration_label.setWordWrap(True)
-        self.narration_label.setStyleSheet("color:#444444;")
+        self.narration_label.setTextFormat(Qt.PlainText)
+        self.narration_label.hide()
 
-        root.addWidget(self.snr_plot, stretch=5)
-        root.addWidget(self.link_state_label, stretch=2)
-        root.addWidget(self.narration_label, stretch=1)
+        self.detail_footer = QWidget(self)
+        self.detail_footer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        entries = QHBoxLayout(self.detail_footer)
+        entries.setContentsMargins(0, 0, 0, 0)
+        entries.setSpacing(8)
+        self.link_detail_button = InfoDetailButton(self.detail_footer)
+        self.link_detail_button.setAccessibleName("实时链路状态详情")
+        self.link_detail_button.clicked.connect(lambda: self._show_detail("link"))
+        self.narration_detail_button = InfoDetailButton(self.detail_footer)
+        self.narration_detail_button.setAccessibleName("演示说明详情")
+        # The assistant floats at the lower right; leave its resting corner
+        # clear in both the text elision and the native button's text area.
+        assistant_space = round(60 * self.logicalDpiX() / 96.0) + 20
+        self.narration_detail_button.setContentsMargins(0, 0, assistant_space, 0)
+        self.narration_detail_button.clicked.connect(lambda: self._show_detail("narration"))
+        entries.addWidget(self.link_detail_button, 1)
+        entries.addWidget(self.narration_detail_button, 1)
+
+        root.addWidget(self.snr_plot, stretch=1)
+        root.addWidget(self.detail_footer, stretch=0)
+        self._update_detail_buttons()
         self._last_render_key = None
+
+    @staticmethod
+    def _plain_link_text(text):
+        document = QTextDocument()
+        document.setHtml(str(text))
+        return document.toPlainText()
+
+    def _update_detail_buttons(self):
+        link_text = self._plain_link_text(self.link_state_label.text())
+        link_lines = [line.strip() for line in link_text.splitlines() if line.strip()]
+        summary = link_lines[1] if len(link_lines) > 1 else link_text.removeprefix("实时链路状态：")
+        self.link_detail_button.setDetails("实时链路状态", summary)
+        self.link_detail_button.setToolTip("打开实时链路状态详情\n" + link_text)
+        narration = self.narration_label.text().removeprefix("演示说明：")
+        self.narration_detail_button.setDetails("演示说明", narration)
+        self.narration_detail_button.setToolTip("打开演示说明详情\n" + narration)
+
+    def _show_detail(self, kind):
+        title = "实时链路状态" if kind == "link" else "演示说明"
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.resize(760, 460)
+        dialog.setMinimumSize(520, 300)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+        layout.addWidget(QLabel(title, dialog))
+        if kind == "link":
+            lines = self._plain_link_text(self.link_state_label.text()).splitlines()
+            rows = []
+            for line in lines:
+                if not line.strip() or line.strip() == title:
+                    continue
+                name, separator, value = line.partition("：")
+                rows.append((name, value if separator else "—"))
+            table = QTableWidget(len(rows), 2, dialog)
+            table.setHorizontalHeaderLabels(["项目", "数值 / 说明"])
+            table.verticalHeader().setVisible(False)
+            # Row sizes must follow the final column widths. A one-shot resize
+            # before the dialog is laid out wraps against the initial narrow
+            # viewport and caches excessively tall rows.
+            table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+            table.horizontalHeader().sectionResized.connect(lambda *_: table.resizeRowsToContents())
+            table.setEditTriggers(QTableWidget.NoEditTriggers)
+            table.setSelectionMode(QTableWidget.NoSelection)
+            table.setAlternatingRowColors(True)
+            table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+            table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+            for row, values in enumerate(rows):
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setToolTip(value)
+                    table.setItem(row, column, item)
+            layout.addWidget(table, 1)
+        else:
+            text = QTextBrowser(dialog)
+            text.setOpenExternalLinks(False)
+            text.setPlainText(self.narration_label.text())
+            layout.addWidget(text, 1)
+        close = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
+        close.button(QDialogButtonBox.Close).setText("关闭")
+        close.rejected.connect(dialog.reject)
+        layout.addWidget(close)
+        dialog.exec_()
+        dialog.deleteLater()
 
     def set_snr_title(self, title: str) -> None:
         self.snr_plot.setTitle(str(title))
@@ -401,3 +493,4 @@ class AdaptiveProcessPlots(QWidget):
         if status.get("last_error"):
             lines.append("错误：" + str(status["last_error"]))
         self.narration_label.setText("演示说明：" + " ".join(lines))
+        self._update_detail_buttons()

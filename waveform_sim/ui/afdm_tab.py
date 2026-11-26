@@ -57,6 +57,7 @@ class AfdmTab(BaseWaveformTab):
         self._apply_preset(0)
         self._set_ui_enabled(True)
         self._update_afdm_info_panel(False)
+        self._install_dynamic_ntn()
 
     def _build_controls(self):
         self.param_group.hide()
@@ -340,6 +341,10 @@ class AfdmTab(BaseWaveformTab):
         self.export_button.setEnabled(bool(self._study_results) and not busy)
 
     def _on_start_clicked(self):
+        if not self._static_tasks_allowed():
+            return
+        if not self._select_experiment(0):
+            return
         try:
             config = self._collect_config()
             self._stop_auto_ber_snr_sweep(strict=True)
@@ -364,6 +369,7 @@ class AfdmTab(BaseWaveformTab):
 
     def suspend_tasks(self):
         """Navigation succeeds only after both workers have relinquished ownership."""
+        self._stop_dynamic_ntn(strict=True)
         self._stop_auto_ber_snr_sweep(strict=True)
         self._stop_live(strict=True)
         self._tasks_suspended = True
@@ -464,6 +470,10 @@ class AfdmTab(BaseWaveformTab):
             self.channel_plot.setYRange(-.5, config.fft_len-.5, padding=0)
 
     def _start_auto_ber_snr_sweep(self):
+        if not self._static_tasks_allowed():
+            return
+        if not self._select_experiment(1):
+            return
         if self._auto_ber_snr_active:
             return
         try:

@@ -10,9 +10,13 @@ This page intentionally removes alpha-beta heatmap and paper-figure modes.
 
 from __future__ import annotations
 
+import json
+import re
 import threading
 import time
 from collections import OrderedDict
+from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
@@ -22,6 +26,7 @@ from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -147,7 +152,7 @@ class FDIDMTab(BaseWaveformTab):
         sim_layout.setContentsMargins(6, 6, 6, 6)
         sim_layout.setSpacing(8)
         sim_layout.addLayout(grid_layout, stretch=4)
-        sim_layout.addWidget(info_widget, stretch=1)
+        sim_layout.addWidget(info_widget, stretch=0)
 
         self.plot_tabs = QTabWidget()
         self.plot_tabs.addTab(sim_tab, "仿真图")
@@ -193,6 +198,7 @@ class FDIDMTab(BaseWaveformTab):
         self._initial_refresh_timer.setSingleShot(True)
         self._initial_refresh_timer.timeout.connect(lambda: self._schedule_auto_ser_snr("初始化"))
         self._initial_refresh_timer.start(400)
+        self._install_dynamic_ntn()
 
     # ------------------------------------------------------------------
     # UI controls
@@ -221,7 +227,7 @@ class FDIDMTab(BaseWaveformTab):
             return row
 
         # --- 索引与搜索 ---
-        idx_group, idx_form = form_group("FDIDM索引 / 搜索")
+        idx_group, idx_form = form_group("FDIDM索引")
         self.alpha_spin = QDoubleSpinBox()
         self.alpha_spin.setRange(0.0, 2.0)
         self.alpha_spin.setDecimals(1)
@@ -233,7 +239,15 @@ class FDIDMTab(BaseWaveformTab):
         self.beta_spin.setDecimals(1)
         self.beta_spin.setSingleStep(0.1)
         self.beta_spin.setValue(0.0)
-        idx_form.addRow("α / β:", row2(self.alpha_spin, self.beta_spin))
+        index_row = QHBoxLayout()
+        index_row.setContentsMargins(0, 0, 0, 0)
+        index_row.setSpacing(6)
+        index_row.addWidget(QLabel("α"))
+        index_row.addWidget(self.alpha_spin, 1)
+        index_row.addSpacing(8)
+        index_row.addWidget(QLabel("β"))
+        index_row.addWidget(self.beta_spin, 1)
+        idx_form.addRow("参数设置:", index_row)
 
         self.search_step_spin = QDoubleSpinBox()
         self.search_step_spin.setRange(0.1, 0.5)
@@ -389,20 +403,27 @@ class FDIDMTab(BaseWaveformTab):
 
 
         # --- 快捷按钮 ---
-        quick_group = QGroupBox("快捷操作")
+        quick_group = QGroupBox("常用操作")
+        self.quick_group = quick_group
+        quick_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         quick_layout = QGridLayout(quick_group)
         quick_layout.setContentsMargins(8, 8, 8, 8)
-        quick_layout.setSpacing(6)
-        self.btn_search_best = QPushButton("理论搜索最优 α/β")
+        quick_layout.setHorizontalSpacing(6)
+        quick_layout.setVerticalSpacing(6)
+        self.btn_export_image = QPushButton("导出图像")
+        self.btn_export_log = QPushButton("导出日志")
+        for column, button in enumerate((self.btn_export_image, self.btn_export_log)):
+            button.setMinimumHeight(32)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            quick_layout.addWidget(button, 0, column)
+
+        # Search workers still update this action's enabled state internally;
+        # the live page exposes only the two export commands requested here.
+        self.btn_search_best = QPushButton("理论搜索最优 α/β", self)
         self.btn_search_best.hide()
-        self.btn_apply_best = QPushButton("应用最优")
+        self.btn_apply_best = QPushButton("应用最优 α/β", self)
         self.btn_apply_best.setEnabled(False)
-        self.btn_regen_channel = QPushButton("重生成信道")
-        self.btn_ofdm = QPushButton("OFDM")
-        self.btn_otfs = QPushButton("OTFS")
-        for index, btn in enumerate((self.btn_apply_best, self.btn_regen_channel, self.btn_ofdm, self.btn_otfs)):
-            btn.setMinimumHeight(28)
-            quick_layout.addWidget(btn, index // 2, index % 2)
+        self.btn_apply_best.hide()
 
         # 高级参数模块已移除。搜索步长、随机种子和相干参数仍保留为内部配置，
         # 由既有默认值驱动，避免破坏后端兼容性。
@@ -441,10 +462,10 @@ class FDIDMTab(BaseWaveformTab):
             content_layout.setSpacing(8)
             for group in groups:
                 content_layout.addWidget(group)
-            content_layout.addStretch(1)
             page = QScrollArea()
             page.setWidgetResizable(True)
             page.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            page.setAlignment(Qt.AlignTop | Qt.AlignLeft)
             page.setWidget(content)
             self.parameter_tabs.addTab(page, title)
 
@@ -458,9 +479,10 @@ class FDIDMTab(BaseWaveformTab):
         self.btn_search_best.clicked.connect(lambda: self._schedule_auto_ser_snr("手动搜索"))
         self.btn_alpha_mc_once.clicked.connect(self._start_manual_alpha_mc_refresh)
         self.btn_apply_best.clicked.connect(self._apply_best_indices)
-        self.btn_regen_channel.clicked.connect(self._regenerate_channel)
-        self.btn_ofdm.clicked.connect(lambda: self._set_indices_ui(0.0, 0.0))
-        self.btn_otfs.clicked.connect(lambda: self._set_indices_ui(1.0, 1.0))
+        self.btn_export_image.clicked.connect(self._export_current_image)
+        self.btn_export_image.setToolTip("将当前仿真图保存为 PNG 图片")
+        self.btn_export_log.clicked.connect(self._export_current_log)
+        self.btn_export_log.setToolTip("导出当前参数、链路状态和最近计算摘要的日志快照")
         self.channel_combo.currentTextChanged.connect(self._sync_profile_defaults)
 
         for widget in [
@@ -697,6 +719,8 @@ class FDIDMTab(BaseWaveformTab):
         return FDIDMTransceiver(**self._backend_kwargs(alpha=alpha, beta=beta, snr_db=snr_db))
 
     def _on_start_clicked(self):
+        if not self._static_tasks_allowed():
+            return
         if self._live_stopping or not self._on_stop_clicked():
             return
         try:
@@ -715,6 +739,8 @@ class FDIDMTab(BaseWaveformTab):
             self.update_info_panel(status_text=f"启动失败：{exc}")
 
     def _on_stop_clicked(self):
+        if self._dynamic_ntn_busy():
+            return self._stop_dynamic_ntn()
         self.update_timer.stop()
         backend = self.tb
         if backend is not None:
@@ -918,6 +944,76 @@ class FDIDMTab(BaseWaveformTab):
             return
         self._set_indices_ui(self._best_alpha, self._best_beta)
 
+    def _report_export_result(self, message):
+        previous = self.status_text_label.text().rstrip()
+        self.update_info_panel(status_text=f"{previous}\n{message}" if previous else message)
+        status_bar = getattr(self.window(), "statusBar", None)
+        if callable(status_bar):
+            status_bar().showMessage(message, 8000)
+
+    def _export_current_image(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出当前仿真图", "fdidm-simulation.png", "PNG 图片 (*.png)"
+        )
+        if not path:
+            return
+        target = Path(path)
+        if not target.suffix:
+            target = target.with_suffix(".png")
+        try:
+            if not self.plot_panel.grab().save(str(target), "PNG"):
+                raise OSError("无法写入所选文件")
+        except OSError as exc:
+            self._report_export_result(f"仿真图导出失败：{exc}")
+            return
+        self._report_export_result(f"仿真图已导出：{target}")
+
+    def _get_ai_log_snapshot(self):
+        """Read displayed state only; do not restart or query the receiver.
+
+        This is a page snapshot, not a complete historical trace. Editable
+        parameters and displayed results are labelled separately so exporting
+        after an edit cannot relabel an older result with a new configuration.
+        """
+        lines = [
+            "FDIDM 仿真日志（页面状态快照）",
+            f"导出时间：{datetime.now().astimezone().isoformat(timespec='seconds')}",
+            f"实验类型：{self.experiment_combo.currentText()}",
+            "当前编辑参数与已显示结果分别记录；本文件不代表完整历史运行日志。",
+            "",
+            "[当前编辑参数]",
+            json.dumps(self._backend_kwargs(), ensure_ascii=False, indent=2),
+        ]
+        for kind, heading in (("metrics", "页面展示的链路状态"), ("config", "页面展示的资源配置")):
+            lines.extend(("", f"[{heading}]"))
+            lines.extend(f"{name}：{value}" for name, value, _ in self._detail_rows(kind))
+        lines.extend(("", "[计算与运行摘要]", self.status_text_label.text()))
+        if self._last_search_result:
+            lines.extend(("", "[最近理论搜索摘要]", self._format_search_text(self._last_search_result)))
+        text = "\n".join(lines).replace("<br>", "\n")
+        # Status strings can include error text; never propagate credential
+        # tokens accidentally embedded there into exported or AI-bound logs.
+        return re.sub(
+            r"(?i)\b(?:sk-[a-z0-9_-]{8,}|Bearer[ \t]+[a-z0-9._~+/-]+=*)",
+            "[REDACTED]", text,
+        )
+
+    def _export_current_log(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出仿真日志", "fdidm-simulation.log", "日志文件 (*.log);;文本文件 (*.txt)"
+        )
+        if not path:
+            return
+        target = Path(path)
+        if not target.suffix:
+            target = target.with_suffix(".log")
+        try:
+            target.write_text(self._get_ai_log_snapshot() + "\n", encoding="utf-8")
+        except OSError as exc:
+            self._report_export_result(f"仿真日志导出失败：{exc}")
+            return
+        self._report_export_result(f"仿真日志已导出：{target}")
+
     # ------------------------------------------------------------------
     # Automatic theory search + SER-SNR curve refresh
     # ------------------------------------------------------------------
@@ -928,7 +1024,7 @@ class FDIDMTab(BaseWaveformTab):
         schedules a fresh workflow:
             current H_tf -> theory search alpha*/beta* -> redraw SER-SNR curves.
         """
-        if self._tasks_suspended:
+        if self._tasks_suspended or not self._static_tasks_allowed():
             self._refresh_on_resume = True
             return
         if not hasattr(self, "_auto_refresh_timer"):
@@ -964,7 +1060,7 @@ class FDIDMTab(BaseWaveformTab):
 
     def _start_auto_ser_snr_refresh(self):
         """Start a new automatic refresh using independent search/plot workers."""
-        if self._tasks_suspended:
+        if self._tasks_suspended or not self._static_tasks_allowed():
             self._refresh_on_resume = True
             return
         # A new refresh supersedes the old one, but must not lose ownership of
@@ -1431,8 +1527,10 @@ class FDIDMTab(BaseWaveformTab):
         return stopped
 
     def suspend_tasks(self):
+        self._stop_dynamic_ntn(strict=True)
         self._refresh_on_resume = (
-            self._auto_refresh_timer.isActive()
+            getattr(self, "_refresh_on_resume", False)
+            or self._auto_refresh_timer.isActive()
             or self._initial_refresh_timer.isActive()
             or self._search_active_token is not None
             or self._alpha_active_token is not None
@@ -1450,6 +1548,8 @@ class FDIDMTab(BaseWaveformTab):
 
     def resume_tasks(self):
         super().resume_tasks()
+        if self._dynamic_ntn_view_active():
+            return
         self.adaptive_timer.start()
         if getattr(self, "_refresh_on_resume", False):
             self._refresh_on_resume = False

@@ -1,9 +1,12 @@
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                              QGroupBox, QPushButton, QLabel,
-                             QDoubleSpinBox, QComboBox, QFormLayout, QTableWidgetItem, QSplitter,
-                             QGridLayout, QSizePolicy, QPlainTextEdit, QScrollArea)
-from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QTextCursor
+                             QDoubleSpinBox, QComboBox, QFormLayout, QTableWidget, QTableWidgetItem, QSplitter,
+                             QDialog, QDialogButtonBox, QHeaderView, QStyle, QStyleOptionButton, QStylePainter,
+                             QGridLayout, QSizePolicy,
+                             QPlainTextEdit, QScrollArea, QSpinBox, QLineEdit, QCheckBox)
+from PyQt5.QtCore import QEvent, QSize, Qt, QTimer
+from PyQt5.QtGui import QPalette, QTextCursor
+from dataclasses import asdict, is_dataclass
 import pyqtgraph as pg
 import numpy as np
 
@@ -75,6 +78,57 @@ class ElidedValueLabel(QLabel):
         self._update_elision()
 
 
+class InfoDetailButton(QPushButton):
+    """A two-line detail entry whose height follows text, not window height."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._title = ""
+        self._summary = ""
+        self.setObjectName("infoDetailButton")
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        return QSize(hint.width(), 2 * self.fontMetrics().lineSpacing() + 18)
+
+    def minimumSizeHint(self):
+        return QSize(0, self.sizeHint().height())
+
+    def setDetails(self, title, summary):
+        self._title = str(title)
+        self._summary = str(summary)
+        self._update_text()
+
+    def _update_text(self):
+        width = max(0, self.contentsRect().width() - 30)
+        summary = self.fontMetrics().elidedText(self._summary, Qt.ElideRight, width)
+        super().setText(f"{self._title}\n{summary}")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_text()
+
+    def paintEvent(self, event):
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.text = ""
+        painter = QStylePainter(self)
+        painter.drawControl(QStyle.CE_PushButton, option)
+        painter.drawItemText(
+            self.contentsRect().adjusted(15, 8, -15, -8),
+            Qt.AlignLeft | Qt.AlignVCenter, self.palette(), self.isEnabled(),
+            self.text(), QPalette.ButtonText,
+        )
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange) and hasattr(self, "_title"):
+            self._update_text()
+            self.updateGeometry()
+
+
 class BaseWaveformTab(QWidget):
     # 右侧图形不再固定死尺寸；下面的数值作为最小尺寸，窗口放大时自动扩展。
     SMALL_PLOT_WIDTH = 270
@@ -82,7 +136,6 @@ class BaseWaveformTab(QWidget):
     WIDE_PLOT_WIDTH = 760
     WIDE_PLOT_HEIGHT = 230
     INFO_PANEL_WIDTH = 760
-    INFO_PANEL_HEIGHT = 150
 
     def __init__(self, waveform_name="Unknown"):
         super().__init__()
@@ -193,7 +246,9 @@ class BaseWaveformTab(QWidget):
         btn_layout.setSpacing(6)
 
         self.btn_start = QPushButton("开始仿真")
+        self.btn_start.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
         self.btn_stop = QPushButton("停止")
+        self.btn_stop.setIcon(self.style().standardIcon(QStyle.SP_MediaStop))
         self.btn_stop.setEnabled(False)
         self.btn_auto_ber_snr = QPushButton("BER-Eb/N0 扫描")
         self.btn_stop_ber_snr = QPushButton("停止扫描")
@@ -305,7 +360,7 @@ class BaseWaveformTab(QWidget):
 
         # 下方：实时信息面板，用来替代原来的大块空白区域
         self.info_panel = self._create_info_panel()
-        layout.addWidget(self.info_panel, stretch=1)
+        layout.addWidget(self.info_panel, stretch=0)
 
         # 初始化图形项
         self.spectrum_curve = self.spectrum_plot.plot(pen='c')  # 青色
@@ -317,10 +372,14 @@ class BaseWaveformTab(QWidget):
         return panel
 
     def _create_info_panel(self) -> QWidget:
-        """创建底部信息面板：实时指标、参数摘要、演示说明。"""
+        """Create two compact entries for detailed status tables.
+
+        The value labels and status text remain as the data contract used by
+        existing waveform pages and the AI context. Dense text is no longer
+        permanently exposed below the plots.
+        """
         panel = QWidget()
-        panel.setMinimumHeight(self.INFO_PANEL_HEIGHT)
-        panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         row = QHBoxLayout(panel)
         row.setContentsMargins(0, 0, 0, 0)
@@ -345,27 +404,97 @@ class BaseWaveformTab(QWidget):
             config_layout,
             ["波形", "FFT/CP", "调制", "采样率", "数据符号", "星座观察"],
         )
+        # These groups are hidden data containers. Keeping them parented to the
+        # page preserves the QLabel objects used by update_info_panel() and the
+        # detail dialogs without taking space below the plots.
+        for hidden_group in (metric_group, config_group):
+            hidden_group.setParent(panel)
+            hidden_group.hide()
 
-        note_group = QGroupBox("演示说明")
-        note_layout = QVBoxLayout(note_group)
-        note_layout.setContentsMargins(6, 4, 6, 4)
-        note_layout.setSpacing(3)
+        # Preserve the status text API for existing tests and AI context, but
+        # keep the verbose text out of the permanent plot footer.
         self.status_text_label = ScrollableStatusText(
             "点击开始仿真后，这里会显示当前链路状态、同步结果和关键参数。"
         )
-        self.status_text_label.setMinimumHeight(90)
-        note_layout.addWidget(self.status_text_label)
+        self.status_text_label.setParent(panel)
+        self.status_text_label.hide()
 
-        for group in (metric_group, config_group, note_group):
-            group.setMinimumWidth(0)
-            group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            row.addWidget(group, stretch=1)
+        self.metric_detail_button = InfoDetailButton(panel)
+        self.metric_detail_button.setToolTip("打开实时链路状态详情表")
+        self.metric_detail_button.clicked.connect(lambda: self._show_info_detail("metrics"))
+
+        self.config_detail_button = InfoDetailButton(panel)
+        # The global assistant sits at this corner. Keep the two lines readable
+        # beneath it without changing the assistant's existing position.
+        assistant_space = round(60 * self.logicalDpiX() / 96.0) + 20
+        self.config_detail_button.setContentsMargins(0, 0, assistant_space, 0)
+        self.config_detail_button.setToolTip("打开帧 / 资源配置详情表")
+        self.config_detail_button.clicked.connect(lambda: self._show_info_detail("config"))
+
+        # Plain native buttons are intentional: the two entries are commands,
+        # not decorative cards or dashboard tiles.
+        row.addWidget(self.metric_detail_button, stretch=1)
+        row.addWidget(self.config_detail_button, stretch=1)
 
         self.update_info_panel(
             metrics={"运行状态": "未启动"},
             config={"波形": self.waveform_name},
         )
         return panel
+
+    def _detail_rows(self, kind):
+        labels = self.metric_value_labels if kind == "metrics" else self.config_value_labels
+        names = self.info_name_labels
+        metric_notes = {
+            "运行状态": "状态", "Eb/N0": "dB", "BER": "Hz", "FER": "ns",
+            "同步度量": "Hz / 相干时间", "CFO估计": "噪声与信道状态",
+        }
+        config_notes = {
+            "波形": "波形名称", "FFT/CP": "帧结构", "调制": "调制方式",
+            "采样率": "MHz", "数据符号": "符号数", "星座观察": "索引与速度",
+        }
+        rows = []
+        notes = metric_notes if kind == "metrics" else config_notes
+        for key, value_label in labels.items():
+            name = names.get(key)
+            title = name.text().rstrip(":") if name is not None else str(key)
+            rows.append((title, value_label.text(), notes.get(key, "—")))
+        return rows
+
+    def _show_info_detail(self, kind):
+        title = "实时链路状态" if kind == "metrics" else "帧 / 资源配置"
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.setModal(True)
+        dialog.resize(720, 430)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        heading = QLabel(title)
+        heading.setObjectName("infoDetailTitle")
+        layout.addWidget(heading)
+
+        table = QTableWidget(len(self._detail_rows(kind)), 3, dialog)
+        table.setHorizontalHeaderLabels(["项目", "数值", "说明"])
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionMode(QTableWidget.NoSelection)
+        table.setAlternatingRowColors(True)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        for row, (name, value, note) in enumerate(self._detail_rows(kind)):
+            table.setItem(row, 0, QTableWidgetItem(name))
+            table.setItem(row, 1, QTableWidgetItem(value))
+            table.setItem(row, 2, QTableWidgetItem(note or "—"))
+        layout.addWidget(table, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
+        buttons.rejected.connect(dialog.reject)
+        buttons.button(QDialogButtonBox.Close).setText("关闭")
+        layout.addWidget(buttons)
+        dialog.exec_()
 
     def _add_value_rows(self, grid_layout: QGridLayout, names):
         """向 QGridLayout 添加“名称: 数值”形式的多行 QLabel。
@@ -423,6 +552,29 @@ class BaseWaveformTab(QWidget):
 
         if status_text is not None and self.status_text_label is not None:
             self.status_text_label.setText(str(status_text))
+        if hasattr(self, "metric_detail_button"):
+            metrics = self._detail_rows("metrics")
+            config = self._detail_rows("config")
+            def compact(rows, limit=38):
+                parts = []
+                for name, value, _ in rows:
+                    value = str(value).replace("\n", " ")
+                    if len(value) > limit:
+                        value = value[:max(1, limit - 1)] + "…"
+                    parts.append(f"{name}：{value}")
+                return " · ".join(parts)
+            metric_summary = compact(metrics[:2])
+            config_summary = compact(config[:3])
+            self.metric_detail_button.setDetails("实时链路状态", metric_summary)
+            self.config_detail_button.setDetails("帧 / 资源配置", config_summary)
+            self.metric_detail_button.setToolTip(
+                "打开实时链路状态详情表\n" + "\n".join(f"{n}：{v}" for n, v, _ in metrics)
+            )
+            self.config_detail_button.setToolTip(
+                "打开帧 / 资源配置详情表\n" + "\n".join(f"{n}：{v}" for n, v, _ in config)
+            )
+        if hasattr(self, 'workflow_summary_label'):
+            self._refresh_workflow_summary()
 
     def _init_plot_style(self):
         """预留样式接口"""
@@ -430,6 +582,7 @@ class BaseWaveformTab(QWidget):
 
     def suspend_tasks(self):
         """Quiesce the shared view after page-owned numerical jobs are stopped."""
+        self._stop_dynamic_ntn(strict=True)
         backend = getattr(self, "tb", None)
         if backend is not None:
             backend.stop()
@@ -446,6 +599,9 @@ class BaseWaveformTab(QWidget):
 
     def resume_tasks(self):
         """Make a page ready for explicit restart; never restart simulation."""
+        if self._dynamic_ntn_view_active():
+            self._tasks_suspended = True
+            return
         self._tasks_suspended = False
         if hasattr(self, '_set_ui_enabled'):
             self._set_ui_enabled(self.tb is None)
@@ -522,7 +678,266 @@ class BaseWaveformTab(QWidget):
         return (p + z*z/(2*bits) + z*np.sqrt(p*(1-p)/bits+z*z/(4*bits*bits))) / (1+z*z/bits)
 
     def _on_stop_clicked(self):
+        if self._dynamic_ntn_busy():
+            return self._stop_dynamic_ntn()
         return self._stop_live()
+
+    def _install_dynamic_ntn(self):
+        """Attach the same complete experiment panel to each software page."""
+        from .dynamic_ntn_widgets import DynamicNTNExperimentPanel
+
+        self.dynamic_ntn_panel = DynamicNTNExperimentPanel(
+            (self.waveform_name,), self, before_start=self.suspend_tasks,
+            active_view=self._dynamic_ntn_view_active, style_plot=self._style_plot)
+        self.plot_tabs.addTab(self.dynamic_ntn_panel, "动态 NTN 过境")
+        self._dynamic_ntn_previous_index = self.plot_tabs.currentIndex()
+        self._dynamic_ntn_splitter_sizes = self.main_splitter.sizes()
+        self.plot_tabs.currentChanged.connect(self._on_dynamic_ntn_view_changed)
+        self._install_experiment_workflow()
+
+    def _install_experiment_workflow(self):
+        """One experiment selector owns both the parameter and result views."""
+        self.experiment_combo = QComboBox()
+        self.experiment_combo.setObjectName('experiment_mode')
+        self.experiment_combo.addItems(
+            ['软波形实时实验', '自适应与理论研究', '动态 NTN 过境'] if self.waveform_name == 'FDIDM'
+            else ['实时链路实验', '参数扫描实验', '动态 NTN 过境'])
+        header = QWidget()
+        header.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(4, 2, 4, 2)
+        header_layout.setSpacing(8)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        row.addWidget(QLabel('实验类型'))
+        row.addWidget(self.experiment_combo)
+        header_layout.addLayout(row, 0)
+        purpose_label = QLabel('实验用途：')
+        purpose_label.setObjectName('workflowPurposeLabel')
+        header_layout.addWidget(purpose_label, 0)
+        self.workflow_summary_label = QLabel()
+        self.workflow_summary_label.setWordWrap(False)
+        self.workflow_summary_label.setTextFormat(Qt.PlainText)
+        self.workflow_summary_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.workflow_summary_label.setMinimumHeight(30)
+        self.workflow_summary_label.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        self.workflow_summary_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        header_layout.addWidget(self.workflow_summary_label, 1)
+        self.layout().insertWidget(0, header)
+        # Base originally uses a horizontal layout. Put the header above the
+        # existing splitter without changing the splitter's ownership or sizes.
+        self.layout().setDirection(QVBoxLayout.TopToBottom)
+        self.layout().setStretchFactor(header, 0)
+        self.layout().setStretchFactor(self.main_splitter, 1)
+        self.plot_tabs.tabBar().hide()
+        self.parameter_tabs.tabBar().hide()
+        self._workflow_groups = []
+        pages = []
+        while self.parameter_tabs.count():
+            scroll = self.parameter_tabs.widget(0)
+            title = self.parameter_tabs.tabText(0)
+            self.parameter_tabs.removeTab(0)
+            pages.append((title, scroll.takeWidget()))
+            scroll.deleteLater()
+        content = QWidget()
+        body = QVBoxLayout(content)
+        body.setContentsMargins(4, 4, 4, 4)
+        self.shared_config_note = QLabel('扫描只改变所选研究变量，其他基准沿用实时链路的场景与收发设置。')
+        self.shared_config_note.setWordWrap(True)
+        self.edit_shared_config_button = QPushButton('编辑共享场景与收发设置')
+        self.edit_shared_config_button.clicked.connect(lambda: self._select_experiment(0))
+        body.addWidget(self.shared_config_note)
+        body.addWidget(self.edit_shared_config_button)
+        for title, page in pages:
+            title = ({'常用': '波形与帧结构', '信道': '信道场景',
+                      '自适应': 'α/β 自适应设置', '统计': '理论曲线与统计设置'}.get(title, title)
+                     if self.waveform_name == 'FDIDM' else
+                     {'星地场景': '星地场景（实时 / 扫描共用）',
+                      '波形与接收': '波形与接收（实时 / 扫描共用）', '性能研究': '参数扫描设置'}.get(title, title))
+            group = QGroupBox(title)
+            group_layout = QVBoxLayout(group)
+            group_layout.setContentsMargins(4, 8, 4, 4)
+            group_layout.addWidget(page)
+            body.addWidget(group)
+            self._workflow_groups.append(group)
+        body.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        self.parameter_tabs.addTab(scroll, '当前实验参数')
+        self._workflow_refresh_timer = QTimer(self)
+        self._workflow_refresh_timer.setSingleShot(True)
+        self._workflow_refresh_timer.setInterval(40)
+        self._workflow_refresh_timer.timeout.connect(self._refresh_workflow_summary)
+        for widget in self.parameter_tabs.findChildren((QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QCheckBox)):
+            signal = (widget.currentIndexChanged if isinstance(widget, QComboBox)
+                      else widget.textChanged if isinstance(widget, QLineEdit)
+                      else widget.toggled if isinstance(widget, QCheckBox) else widget.valueChanged)
+            signal.connect(lambda *_: self._workflow_refresh_timer.start())
+        self.experiment_combo.currentIndexChanged.connect(self._select_experiment)
+        self.update_timer.timeout.connect(self._refresh_workflow_summary)
+        for name in ('study_point', 'study_finished'):
+            signal = getattr(self, name, None)
+            if signal is not None:
+                signal.connect(lambda *_: self._refresh_workflow_summary())
+        self._sync_experiment_controls()
+
+    def _select_experiment(self, index):
+        self.plot_tabs.setCurrentIndex(index)
+        return self.plot_tabs.currentIndex() == index
+
+    def _sync_experiment_controls(self):
+        if not hasattr(self, 'experiment_combo'):
+            return
+        index = self.plot_tabs.currentIndex()
+        self.experiment_combo.blockSignals(True)
+        self.experiment_combo.setCurrentIndex(index)
+        self.experiment_combo.blockSignals(False)
+        fdidm = self.waveform_name == 'FDIDM'
+        for number, group in enumerate(self._workflow_groups):
+            group.setVisible((number < 2 or index == 1) if fdidm else (number == 2 if index == 1 else number < 2))
+        self.shared_config_note.setVisible(index == 1 and not fdidm)
+        self.edit_shared_config_button.setVisible(index == 1 and not fdidm)
+        self.run_controls_group.setTitle('' if fdidm and index == 0 else '自适应实验运行' if fdidm and index == 1 else '参数扫描运行' if index == 1 else '实时链路运行')
+        self.btn_start.setVisible(index == 0 or fdidm)
+        self.btn_stop.setVisible(index == 0 or fdidm)
+        self.btn_start.setText('开始自适应实验' if fdidm and index == 1 else '开始实时仿真')
+        self.btn_auto_ber_snr.setVisible(index == 1 and not fdidm)
+        self.btn_stop_ber_snr.setVisible(index == 1)
+        self._refresh_workflow_summary()
+
+    def get_experiment_context(self):
+        index = self.plot_tabs.currentIndex()
+        mode = ('live', 'study', 'dynamic')[index]
+        title = self.experiment_combo.itemText(index)
+        if index == 2:
+            snapshot = self.dynamic_ntn_panel.snapshot()
+            config = snapshot.get('channel_config')
+            return dict(mode=mode, mode_title=title, config_source='dynamic_run' if config else 'dynamic_draft',
+                        channel_summary=(config or {}).get('profile', self.dynamic_ntn_panel.profile_combo.currentText()),
+                        result_config=config, next_config=None)
+        try:
+            draft = (self._backend_kwargs() if self.waveform_name == 'FDIDM' else asdict(self._collect_config()))
+            error = ''
+        except (TypeError, ValueError) as exc:
+            draft, error = {}, str(exc)
+        result = getattr(self, '_study_config' if index == 1 else '_live_config', None)
+        measured = bool(getattr(self, '_study_results', None) if index == 1 else
+                        getattr(self, '_last_live_snapshot', None) or getattr(self, 'tb', None))
+        running = bool(self._auto_ber_snr_active if index == 1 else getattr(self, 'tb', None))
+        measured = measured or running
+        frozen = asdict(result) if is_dataclass(result) and measured else None
+        profile_widget = getattr(self, 'profile_combo', getattr(self, 'channel_combo', None))
+        profile = draft.get('profile', draft.get('ntn_profile', profile_widget.currentText() if profile_widget else ''))
+        estimator_widget = getattr(self, 'estimator_combo', getattr(self, 'decoder_combo', None))
+        estimator = estimator_widget.currentText() if estimator_widget else ''
+        equalizer_widget = getattr(self, 'equalizer_combo', None)
+        equalizer = equalizer_widget.currentText() if equalizer_widget else ''
+        summary = f'{profile} · {estimator}' + (f' / {equalizer}' if equalizer else '')
+        if self.waveform_name == 'FDIDM' and self.tb is not None:
+            runtime = getattr(self.tb, 'config', None)
+            runtime = asdict(runtime) if is_dataclass(runtime) else {}
+            profile = runtime.get('ntn_profile', runtime.get('channel_model', profile))
+            summary = f'{profile} · {runtime.get("detector", estimator)}'
+            if 'snr_db' in runtime:
+                summary += f' · {runtime.get("snr_definition", "Eb/N0")} {runtime["snr_db"]:g} dB'
+            return dict(mode=mode, mode_title=title, config_source='running_runtime',
+                        channel_summary=summary, result_config=None, runtime_config=runtime,
+                        next_config=draft, error=error)
+        return dict(mode=mode, mode_title=title, config_source=('running' if running else 'result') if frozen else 'draft',
+                    channel_summary=summary, result_config=frozen, next_config=draft, error=error)
+
+    def _refresh_workflow_summary(self):
+        context = self.get_experiment_context()
+        source = '下一次配置' if context.get('result_config') and context['mode'] != 'dynamic' else '当前配置'
+        if context['config_source'] == 'running_runtime':
+            source = '运行中参数'
+        text = f'{self.waveform_name} · {context["mode_title"]} | {source}：{context["channel_summary"]}'
+        if context['config_source'] == 'running_runtime':
+            text += ' | 运行中参数实时生效，α/β 以自适应轨迹为准'
+        elif context.get('result_config') and context['mode'] != 'dynamic':
+            cfg = context['result_config']
+            state = '运行配置' if context['config_source'] == 'running' else '已显示结果'
+            csi = {'pilot_ls': '导频 LS', 'training_ls': '训练 LS', 'ideal': '理想 CSI 参考'}.get(cfg.get('estimator'), '')
+            text += f' | {state}：{cfg.get("profile", "")} · {csi} / {cfg.get("equalizer", "").upper()} · {cfg.get("modulation", "")} · Eb/N0={cfg.get("ebn0_db", "")} dB；修改设置只影响下一次运行。'
+        elif context['mode'] == 'study' and self.waveform_name != 'FDIDM':
+            text += ' | 扫描沿用实时链路的场景与收发基准'
+        elif self.waveform_name == 'FDIDM' and context['mode'] != 'dynamic':
+            text += ' | 当前为编辑参数，启动后生成结果'
+        if context.get('error'):
+            text += f' | 下一次配置尚未有效：{context["error"]}'
+        if context['config_source'] == 'running_runtime':
+            display_text = f"{context['channel_summary']} | 运行中参数实时生效"
+        elif context.get('result_config') and context['mode'] != 'dynamic':
+            cfg = context['result_config']
+            next_cfg = context.get('next_config') or {}
+            result_profile = cfg.get('profile', '')
+            next_profile = next_cfg.get('profile', '')
+            profile_text = result_profile
+            if next_profile and next_profile != result_profile:
+                profile_text = f"结果 {result_profile} · 下一次 {next_profile}"
+            display_text = (
+                f"已显示结果：{profile_text} · {cfg.get('modulation', '')} · "
+                f"Eb/N0={cfg.get('ebn0_db', '')} dB；修改设置影响下一次运行"
+            )
+        elif context['mode'] == 'study' and self.waveform_name != 'FDIDM':
+            display_text = f"扫描沿用共享链路基准：{context['channel_summary']}"
+        elif self.waveform_name == 'FDIDM' and context['mode'] != 'dynamic':
+            display_text = "在 NTN 星地信道下观察接收星座、SER 曲线和链路状态"
+        else:
+            display_text = text
+        if self.waveform_name == 'FDIDM':
+            purposes = {
+                'live': '在 NTN 星地信道下观察接收星座、SER 曲线和链路状态',
+                'study': '观察 α/β 自适应过程及理论 SER-SNR 性能',
+                'dynamic': '观察 NTN 过境时的信道演变与收发性能',
+            }
+            display_text = purposes.get(context['mode'], display_text)
+            if context['config_source'] == 'running_runtime':
+                display_text += '；运行中参数实时生效'
+        if context.get('error'):
+            display_text = f"{display_text} | 配置需要检查"
+        self.workflow_summary_label.setText(display_text)
+        self.workflow_summary_label.setToolTip(text)
+
+    def _dynamic_ntn_view_active(self):
+        panel = getattr(self, "dynamic_ntn_panel", None)
+        return panel is not None and self.plot_tabs.currentWidget() is panel
+
+    def _dynamic_ntn_busy(self):
+        panel = getattr(self, "dynamic_ntn_panel", None)
+        return panel is not None and panel.is_running()
+
+    def _static_tasks_allowed(self):
+        return not (self._dynamic_ntn_view_active() or self._dynamic_ntn_busy())
+
+    def _stop_dynamic_ntn(self, *, strict=False):
+        panel = getattr(self, "dynamic_ntn_panel", None)
+        return panel.stop(strict=strict) if panel is not None else True
+
+    def _on_dynamic_ntn_view_changed(self, index):
+        previous = self._dynamic_ntn_previous_index
+        selected = self._dynamic_ntn_view_active()
+        if index != previous:
+            try:
+                self.suspend_tasks()
+            except Exception as exc:
+                self.plot_tabs.blockSignals(True)
+                self.plot_tabs.setCurrentIndex(previous)
+                self.plot_tabs.blockSignals(False)
+                self.update_info_panel(status_text=f"任务尚未停止，保持当前页面：{exc}")
+                self._sync_experiment_controls()
+                return
+            if selected:
+                self._dynamic_ntn_splitter_sizes = self.main_splitter.sizes()
+            self.controls_panel.setVisible(not selected)
+            if not selected:
+                self.main_splitter.setSizes(self._dynamic_ntn_splitter_sizes)
+                self.resume_tasks()
+        self._dynamic_ntn_previous_index = index
+        self._sync_experiment_controls()
 
     def _stop_live(self, strict=False):
         backend = self.tb

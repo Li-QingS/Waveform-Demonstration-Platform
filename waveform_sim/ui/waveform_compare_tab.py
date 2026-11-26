@@ -64,6 +64,12 @@ class WaveformCompareTab(QWidget):
         }
 
         self._init_ui()
+        from .dynamic_ntn_widgets import DynamicNTNExperimentPanel
+        self.dynamic_ntn_panel = DynamicNTNExperimentPanel(
+            ("OFDM", "OTFS", "AFDM"), self, before_start=self.suspend_tasks,
+            active_view=lambda: self.tabs.currentWidget() is self.dynamic_ntn_panel,
+            style_plot=self._style_plot_widget, default_scenario="increasing_dynamics")
+        self.tabs.addTab(self.dynamic_ntn_panel, "动态 NTN 三波形对比")
         self._connect_signals()
         self._update_panel_titles()
 
@@ -584,7 +590,8 @@ class WaveformCompareTab(QWidget):
     def _set_controls_state(self, running=None):
         live = self.live_runner.is_running()
         scan = self._scan_worker is not None and self._scan_worker.is_alive()
-        busy = live or scan
+        panel = getattr(self, "dynamic_ntn_panel", None)
+        busy = live or scan or (panel is not None and panel.is_running())
         for control in (self.wave1_combo, self.wave2_combo, self.mod_combo, self.snr_spin,
                         self.cfo_spin, self.doppler_spin, self.seed_spin, self.receiver_combo,
                         self.csi_combo,
@@ -627,6 +634,8 @@ class WaveformCompareTab(QWidget):
         self._scan_signature = None
 
     def _on_start_clicked(self):
+        if self.dynamic_ntn_panel.is_active() or self.dynamic_ntn_panel.is_running():
+            return
         params = {
             'waveforms': (self.wave1_combo.currentText(), self.wave2_combo.currentText()),
             'snr_db': float(self.snr_spin.value()), 'cfo_hz': float(self.cfo_spin.value()),
@@ -659,6 +668,8 @@ class WaveformCompareTab(QWidget):
         self._set_controls_state()
 
     def _on_stop_clicked(self, silent=False):
+        if self.dynamic_ntn_panel.is_running():
+            return self.dynamic_ntn_panel.stop()
         self._stop_live(silent=silent)
 
     def _stop_live(self, *, silent=False, strict=False):
@@ -694,6 +705,8 @@ class WaveformCompareTab(QWidget):
         return np.linspace(start, end, int(count))
 
     def _on_scan_start_clicked(self):
+        if self.dynamic_ntn_panel.is_active() or self.dynamic_ntn_panel.is_running():
+            return
         try:
             params = {
                 'snr_db': float(self.scan_snr_spin.value()), 'mod_order': self.scan_mod_combo.currentText(),
@@ -765,13 +778,19 @@ class WaveformCompareTab(QWidget):
     def _on_mode_changed(self, index):
         if index == self._mode_index:
             return
-        success = self._stop_live(silent=True) if index == 1 else self._stop_scan(silent=True)
+        if self._mode_index == 0:
+            success = self._stop_live(silent=True)
+        elif self._mode_index == 1:
+            success = self._stop_scan(silent=True)
+        else:
+            success = self.dynamic_ntn_panel.stop()
         if not success:
             self.tabs.blockSignals(True)
             self.tabs.setCurrentIndex(self._mode_index)
             self.tabs.blockSignals(False)
             return
         self._mode_index = index
+        self._set_controls_state()
 
     def _update_scan_setup_note(self, *_):
         if not hasattr(self, "scan_note_label"):
@@ -794,6 +813,7 @@ class WaveformCompareTab(QWidget):
         )
 
     def suspend_tasks(self):
+        self.dynamic_ntn_panel.stop(strict=True)
         self._stop_live(silent=True, strict=True)
         self._stop_scan(silent=True, strict=True)
 

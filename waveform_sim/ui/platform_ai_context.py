@@ -172,11 +172,15 @@ def _image_summary(item, attr_name: str):
             "peak_position": peak, "peak_value": float(values[tuple(peak)]), "samples": samples[:40]}
 
 
-def _generic_charts(page, page_id=""):
+def _generic_charts(page, page_id="", *, experiment_root=None):
     charts = []
     item_names = _nested_item_names(page)
     seen_images = set()
-    for plot in page.findChildren(pg.PlotWidget):
+    excluded = getattr(page, "dynamic_ntn_panel", None)
+    chart_root = experiment_root if experiment_root is not None else page
+    for plot in chart_root.findChildren(pg.PlotWidget):
+        if excluded is not None and excluded.isAncestorOf(plot):
+            continue
         for attr_name, item in vars(plot).items():
             if isinstance(item, (pg.PlotDataItem, pg.ScatterPlotItem, pg.ImageItem)):
                 item_names[id(item)] = f"{getattr(plot, 'objectName', lambda: '')() or 'plot'}.{attr_name}"
@@ -213,6 +217,10 @@ def _generic_charts(page, page_id=""):
                                    "visible": bool(plot.isVisible()), "series": [], "image": image,
                                    "available": bool(image.get("finite_cells", 0)),
                                    "note": "二维图像为当前页面缓存的显示值；仅提供有界统计和采样单元。"})
+    # A direct page attribute may belong to an inactive experiment. Scoped
+    # snapshots include only images recovered from the selected plot tree.
+    if experiment_root is not None:
+        return charts
     for attr_name, item in _owned_items(page):
         # ImageItems are often graphics items rather than QObject children; include
         # direct page attributes even when their plot cannot be recovered.
@@ -295,7 +303,7 @@ def _has_scan_result(snapshot) -> bool:
     return False
 
 
-def _result_configs(page, subview):
+def _result_configs(page, subview, *, experiment_mode=None):
     configs = {}
     study_results = getattr(page, "_study_results", None)
     study_config = getattr(page, "_study_config", None)
@@ -307,6 +315,9 @@ def _result_configs(page, subview):
     scan = _scan_snapshot(page)
     if _has_scan_result(scan) and scan.get("config") is not None:
         configs["scan"] = _safe(scan["config"])
+    if experiment_mode is not None:
+        current = {experiment_mode: configs[experiment_mode]} if experiment_mode in configs else {}
+        return current.get(experiment_mode), current
     subview_lower = subview.lower()
     if "性能研究" in subview or "研究" in subview_lower or subview_lower == "results":
         selected = configs.get("study") or configs.get("scan") or configs.get("live")
@@ -327,13 +338,18 @@ def _status_metrics(page):
     return {key: _safe(status[key]) for key in keys if key in status}
 
 
-def _displayed_summary(page):
+def _displayed_summary(page, *, experiment_root=None, experiment_mode=None):
     """Short operational state rendered by the current page, never editable payload text."""
     names = ("decode_status_label", "status_text_label", "study_progress", "scan_summary",
              "scan_note_label", "note_label", "observation_stats_label")
     summary = {}
     for name in names:
         widget = getattr(page, name, None)
+        if experiment_root is not None:
+            owned = widget is not None and experiment_root.isAncestorOf(widget)
+            scope_label = (name == "study_progress" and experiment_mode == "study")
+            if not owned and not scope_label:
+                continue
         text = getattr(widget, "text", None)
         if callable(text):
             try:
@@ -346,6 +362,8 @@ def _displayed_summary(page):
     if isinstance(labels, dict):
         metrics = {}
         for name, widget in list(labels.items())[:20]:
+            if experiment_root is not None and not experiment_root.isAncestorOf(widget):
+                continue
             text = getattr(widget, "text", None)
             if callable(text):
                 try:
@@ -418,19 +436,21 @@ def _chart_has_measurement(charts):
     return False
 
 
-def _cached_results(page):
+def _cached_results(page, *, experiment_mode=None):
     candidates = []
     study_results = getattr(page, "_study_results", None)
-    if study_results:
+    if study_results and experiment_mode in (None, "study"):
         candidates.append({"name": "study", "points": len(study_results), "value": _safe(study_results[:12])})
-    if _has_live_snapshot(page):
+    if experiment_mode in (None, "live") and _has_live_snapshot(page):
         candidates.append({"name": "live", "value": _safe(getattr(page, "_last_live_snapshot", {}))})
     scan = _scan_snapshot(page)
-    if _has_scan_result(scan):
+    if experiment_mode in (None, "scan") and _has_scan_result(scan):
         candidates.append({"name": "scan", "value": _safe({"status": scan.get("status"), "done": scan.get("done"),
                                                                "cfo": scan.get("cfo"), "doppler": scan.get("doppler")})})
     metrics = _status_metrics(page)
-    if any(bool(metrics.get(key)) for key in ("frames_processed", "frames_decode_ok", "ser_symbols_total")):
+    measured_status = any(bool(metrics.get(key)) for key in
+                          ("frames_processed", "frames_decode_ok", "ser_symbols_total"))
+    if experiment_mode in (None, "live") and measured_status:
         candidates.append({"name": "displayed_status", "value": metrics})
     return candidates[:12]
 
@@ -458,6 +478,38 @@ def _page_snapshot(window):
     return page_id, PAGE_TITLES.get(page_id, "当前页面"), mode, page
 
 
+def _dynamic_platform_context(page, page_id, title, workspace_name):
+    panel = getattr(page, "dynamic_ntn_panel", None)
+    if panel is None or not panel.is_active():
+        return None
+    dynamic = panel.ai_context()
+    charts = _generic_charts(panel, page_id)
+    for chart in charts:
+        # Channel coefficients describe the model, not decoded observations.
+        title_text = chart.get("title", "").lower()
+        if any(term in title_text for term in ("doppler", "loss", "channel", "path", "信道", "多径", "损耗", "路径", "增益", "时延")):
+            chart["group"] = "生成的信道轨迹"
+            for series in chart.get("series", []):
+                series["kind"] = "reference"
+    has_results = bool(dynamic.get("has_results"))
+    latest = dynamic.get("selected_window") or dynamic.get("latest_window")
+    subview = "动态 NTN 过境"
+    platform = {"guide": get_page_guide(page_id), "page_id": page_id, "page_title": title,
+                "workspace": workspace_name, "subview": subview,
+                "running": bool(dynamic.get("running")), "running_state": bool(dynamic.get("running")),
+                "has_results": has_results, "controls": _controls(panel),
+                "displayed_metrics": _safe(latest or {}), "displayed_summary": _safe(dynamic),
+                "cached_results": [{"name": "dynamic_ntn", "value": _safe(latest)}] if has_results else [],
+                "result_config": _safe(dynamic.get("config")),
+                "result_configs": {"dynamic_ntn": _safe(dynamic.get("config"))}}
+    return {"context_id": f"{page_id}:dynamic_ntn", "source_description": f"{title} / {subview}",
+            "log_text": "", "platform_context": platform,
+            "chart_context": {"source": "current_dynamic_ntn_experiment", "selected_tab": subview,
+                              "has_data": has_results and any(c.get("available") for c in charts),
+                              "charts": charts[:30],
+                              "scope": "仅当前动态实验；信道轨迹为模型状态，SER/BER为实际硬判统计。"}}
+
+
 def build_platform_context(window) -> dict:
     page_id, title, workspace_name, page = _page_snapshot(window)
     if page is None:
@@ -472,10 +524,24 @@ def build_platform_context(window) -> dict:
                 "chart_context": {"source": "current_page_charts", "selected_tab": "", "has_data": False, "charts": [], "scope": "当前页面"},
                 "platform_context": platform}
 
+    dynamic = _dynamic_platform_context(page, page_id, title, workspace_name)
+    if dynamic is not None:
+        return dynamic
+
     subview = _subview(page)
     context_id = f"{page_id}:{subview}" if subview else page_id
+    workflow = getattr(page, "get_experiment_context", None)
+    workflow_context = workflow() if callable(workflow) else None
+    experiment_mode = None
+    experiment_root = None
+    tabs = getattr(page, "plot_tabs", None)
+    if isinstance(workflow_context, dict) and isinstance(tabs, QTabWidget):
+        mode = workflow_context.get("mode")
+        if mode in {"live", "study"}:
+            experiment_mode = mode
+            experiment_root = tabs.currentWidget()
     charts = []
-    if hasattr(page, "_get_ai_chart_context"):
+    if experiment_root is None and hasattr(page, "_get_ai_chart_context"):
         try:
             charts_context = page._get_ai_chart_context()
             charts = list(charts_context.get("charts", []))
@@ -483,17 +549,21 @@ def build_platform_context(window) -> dict:
             charts = []
     log_text = _log_snapshot(page)
     if not charts:
-        charts = _generic_charts(page, page_id)
-    cached_results = _cached_results(page)
-    result_config, result_configs = _result_configs(page, subview)
+        charts = _generic_charts(page, page_id, experiment_root=experiment_root)
+    cached_results = _cached_results(page, experiment_mode=experiment_mode)
+    result_config, result_configs = _result_configs(page, subview, experiment_mode=experiment_mode)
     running = _running_state(page)
     has_results = bool(cached_results) or _chart_has_measurement(charts)
     platform = {"guide": get_page_guide(page_id), "page_id": page_id, "page_title": title,
                 "workspace": workspace_name, "subview": subview, "running": running,
                 "running_state": running, "has_results": has_results, "controls": _controls(page),
-                "displayed_metrics": _status_metrics(page), "displayed_summary": _displayed_summary(page),
+                "displayed_metrics": {} if experiment_mode == "study" else _status_metrics(page),
+                "displayed_summary": _displayed_summary(page, experiment_root=experiment_root,
+                                                        experiment_mode=experiment_mode),
                 "cached_results": cached_results, "result_config": result_config,
                 "result_configs": result_configs}
+    if workflow_context is not None:
+        platform["experiment_workflow"] = _safe(workflow_context)
     has_chart_data = bool(any(chart.get("available") for chart in charts))
     if workspace_name == "simulation":
         # Reference diagrams remain in the snapshot for guidance. Result analysis

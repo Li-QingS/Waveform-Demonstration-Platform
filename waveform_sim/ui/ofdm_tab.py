@@ -63,6 +63,7 @@ class OfdmTab(BaseWaveformTab):
         self._apply_preset(0)
         self._set_ui_enabled(True)
         self._update_ofdm_info_panel(False)
+        self._install_dynamic_ntn()
 
     def _build_controls(self):
         self.param_group.hide()
@@ -282,6 +283,10 @@ class OfdmTab(BaseWaveformTab):
         self.export_button.setEnabled(bool(self._study_results) and not busy)
 
     def _on_start_clicked(self):
+        if not self._static_tasks_allowed():
+            return
+        if not self._select_experiment(0):
+            return
         if self._live_stopping or self._study_stopping:
             return
         try:
@@ -364,6 +369,7 @@ class OfdmTab(BaseWaveformTab):
 
     def suspend_tasks(self):
         """Keep ownership and block navigation until both workers have exited."""
+        self._stop_dynamic_ntn(strict=True)
         study_stopped = self._stop_auto_ber_snr_sweep()
         live_stopped = self._stop_live()
         if not study_stopped or not live_stopped:
@@ -446,6 +452,10 @@ class OfdmTab(BaseWaveformTab):
         self.status_text_label.setToolTip(json.dumps(summary, ensure_ascii=False, indent=2))
 
     def _start_auto_ber_snr_sweep(self):
+        if not self._static_tasks_allowed():
+            return
+        if not self._select_experiment(1):
+            return
         if self._auto_ber_snr_active or self._live_stopping or self._study_stopping:
             return
         try:

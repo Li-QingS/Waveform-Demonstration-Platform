@@ -26,30 +26,35 @@ def test_ofdm_guidance_gives_real_time_and_research_operator_sequences():
 
     assert _workflow(guide, "实时星地链路")["steps"] == [
         "在“星地场景”和“波形与接收”中确认参数。",
-        "点击“开始仿真”。",
-        "在“实时星地链路”查看链路指标、频谱和星座。",
+        "选择实时实验并点击“开始实时仿真”。",
+        "在“实时链路实验”查看链路指标、频谱和星座。",
         "点击“停止”结束当前链路。",
     ]
     assert _workflow(guide, "性能研究")["steps"] == [
-        "切换到“性能研究”，设置“研究变量”“扫描取值”和“每点帧数”。",
+        "在“实验类型”选择“参数扫描实验”，设置“研究变量”“扫描取值”和“每点帧数”。",
         "点击“开始性能扫描”。",
         "完成后查看 BER、EVM、统计上界和结果表。",
         "点击“导出研究结果 (JSON)”保存研究快照。",
     ]
 
 
-def test_fdidm_guidance_uses_automatic_refresh_and_only_applies_visible_ready_result():
+def test_fdidm_guidance_uses_current_refresh_and_export_commands():
     guide = get_page_guide("simulation.fdidm")
 
     assert _workflow(guide, "自动理论刷新")["steps"] == [
-        "修改页面参数，或点击“重生成信道”。",
+        "修改页面参数，系统会自动刷新理论曲线。",
         "等待自动理论搜索及 α-SER、SER-SNR 曲线刷新完成。",
-        "仅当“应用最优”可用且结果符合当前实验条件时，点击“应用最优”。",
+        "需要调整索引时，在“FDIDM索引”的“参数设置”中分别修改 α、β。",
+    ]
+    assert _workflow(guide, "导出仿真结果")["steps"] == [
+        "在“常用操作”中点击“导出图像”，选择 PNG 保存位置。",
+        "点击“导出日志”，保存当前参数、已显示状态和计算摘要的日志快照。",
     ]
     assert all(
-        "理论搜索最优 α/β" not in step
+        removed not in step
         for workflow in guide["workflows"]
         for step in workflow["steps"]
+        for removed in ("理论搜索最优 α/β", "重生成信道", "应用最优", "恢复默认参数")
     )
 
 
