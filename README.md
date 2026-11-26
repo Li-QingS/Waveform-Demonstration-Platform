@@ -1,215 +1,197 @@
-# FDIDM / OFDM / OTFS / AFDM 波形演示平台
+# 星地通信多波形研究与验证平台
 
-基于 Python、PyQt5 和 pyqtgraph 的桌面实验平台，提供四种波形的本地仿真、星地链路参数研究、三波形配对比较，以及 USRP 硬件链路验证。平台 AI 助手可结合当前页面、图表和日志解释结果、提供操作指导。
+**Waveform-Demonstration-Platform** 是基于 Python、PyQt5 和 pyqtgraph 的科研型桌面实验平台，覆盖 FDIDM、OFDM、OTFS、AFDM 的软件仿真、动态 NTN 信道研究、波形性能比较及 USRP 原型链路验证。
 
-纯仿真无需 USRP、GNU Radio 或 AI 服务。硬件验证和 AI 对话分别按需配置。
+平台围绕一条研究流程建设：**提出波形或接收方法 → 在可控信道下比较 → 观察动态演进 → 用真实错误计数验证 → 在具备条件时开展硬件实验 → 保存证据并复盘。**
 
-## 安装与启动
+当前代码已具备这条流程的主要实验入口，后续工作集中在实验体验、统一记录、计算效率和更系统的硬件验证。纯软件仿真不依赖 USRP、GNU Radio 或 AI 服务。
 
-项目声明支持 **Python 3.10 及以上版本**；仓库的 CI 和 conda 环境使用 **Python 3.11**。以下命令在仓库根目录执行。
+[快速启动](#快速启动) · [系统架构](#系统架构) · [已完成的能力](#已完成的能力) · [建设状态与待优化方向](#建设状态与待优化方向) · [安装与使用指南](markdown/PLATFORM_USAGE.md)
 
-Windows PowerShell 本地仿真环境：
+## 为什么建设这个平台
+
+星地与高速移动链路中的公共多普勒、残余频偏、多径时延和时变衰落会共同影响收发性能。研究不同波形时，还必须考虑信道估计、均衡器、训练开销和计算预算；这些条件会改变实验结论。
+
+本项目的出发点是解决波形研究中几个实际问题：
+
+- **实验容易分散。** 不同脚本、页面和硬件程序各自配置参数，难以确认是否研究了同一问题。
+- **比较条件容易失配。** 相同 Eb/N0 标签不一定意味着相同发送能量、信息比特、导频开销或接收预算。
+- **静态曲线不足以解释演进过程。** 单个信道快照不能完整描述过境或动态压力逐渐变化时的接收行为。
+- **优化目标与链路证据需要分别验证。** 预测 SER、GMI、实际误码、恢复文本和 CRC 分别回答不同问题。
+
+因此，平台既提供单波形的独立研究入口，也建设共享信道、配对收发、原始计数和可重放轨迹，让结论能够追溯到实验条件。FDIDM 以参数化波形和自适应过程为重点；OFDM、OTFS、AFDM 则提供共同条件下的三波形比较。
+
+## 平台解决什么问题
+
+| 使用场景 | 可开展的工作 | 主要输出 |
+| --- | --- | --- |
+| 波形与接收算法研究 | 调整波形、CSI、频偏、时延与均衡参数，检查收发行为 | BER、SER、EVM、星座、频谱及错误计数 |
+| 动态星地信道研究 | 在固定 NTN 轮廓下研究过境或低→中→高动态压力 | 演进曲线、分阶段统计、轨迹与接收诊断 |
+| FDIDM 自适应研究 | 观察 α/β 搜索、参数切换和收益门限的作用 | 预测目标、实际性能、参数轨迹与决策记录 |
+| USRP 原型验证 | 配置设备和射频链路，发送数据并核对接收 | 恢复文本、CRC、链路指标和运行日志 |
+| 教学与实验复盘 | 将参数、图表、物理模型和结果证据放在同一工作区解释 | 配置快照、导出记录及可选 AI 分析 |
+
+## 系统架构
+
+平台按界面、任务、信道与收发、硬件、记录服务分层。软件动态信道通过显式运行上下文共享；真实射频链路使用独立硬件后端。
+
+```mermaid
+flowchart TB
+    UI["桌面工作区：单波形 / 波形对比 / 硬件验证"]
+    UI --> SIM["软件实验任务"]
+    UI --> HW["硬件验证任务"]
+    UI --> AI["当前实验上下文与 AI 助手"]
+    SIM --> SINGLE["独立波形与参数扫描"]
+    SIM --> DYN["共享动态 NTN 实验"]
+    DYN --> CHANNEL["冻结配置 / 连续信道 / 完整轨迹重放"]
+    DYN --> RX["共同资源收发 / CSI 跟踪 / 接收预算 / 原始计数"]
+    SINGLE --> CORE["调制、波形变换、指标与兼容接口"]
+    RX --> CORE
+    HW --> RADIO["USRP 收发 / 同步 / FEC / CSI / 链路证据"]
+    RADIO --> GMI["FDIDM 有限库 GMI 选择与 ABBA 验证"]
+    SIM --> SAVE["配置、窗口统计、日志与实验产物"]
+    HW --> SAVE
+    AI --> API["按需调用兼容聊天 API"]
+```
+
+| 层次 | 主要位置 | 职责与边界 |
+| --- | --- | --- |
+| 桌面界面与任务导航 | [ui/](waveform_sim/ui/)、[main_window.py](waveform_sim/ui/main_window.py) | 首页、工作区、单波形实验类型、参数和结果联动；页面按需加载 |
+| 通用数值与兼容接口 | [core/](waveform_sim/core/)、[engine.py](waveform_sim/core/engine.py) | 配置、调制、变换和指标；LinkSimulator 保留旧收发机接口，动态实验另有显式任务入口 |
+| 独立波形研究 | [simulation/](waveform_sim/simulation/) | 四波形收发、自适应、NTN 参数研究及原静态比较；各研究模型保留自身接收假设 |
+| 共享动态信道 | [dynamic_ntn_channel.py](waveform_sim/simulation/dynamic_ntn_channel.py) | 固定 PDP、连续参数与复增益、分数时延传播、随机访问和版本化轨迹重放；不依赖 Qt |
+| 动态收发与统计 | [适配器](waveform_sim/simulation/dynamic_ntn_adapter.py)、[跟踪](waveform_sim/simulation/dynamic_ntn_tracking.py)、[域接收](waveform_sim/simulation/dynamic_domain_receiver.py)、[运行器](waveform_sim/simulation/dynamic_waveform_compare.py) | 实际调制与硬判、共同训练、CSI 估计、接收预算、完整配对窗口和轨迹聚类统计 |
+| 自适应与硬件 | [gmi/](waveform_sim/gmi/)、[hardware/](waveform_sim/hardware/) | GMI 数值核心独立于硬件依赖；硬件后端处理设备、收发和验证证据 |
+| 记录、诊断与 AI | [service/](waveform_sim/service/)、[diagnostics/](waveform_sim/diagnostics/) | 实验配置、事件、报告、导出和受控 AI 上下文；自动归档按具体入口接入 |
+
+当前架构保留了旧实时模型、独立 NTN 研究与新共享动态链路。使用结果时应先确认具体入口的帧结构、接收机和统计口径。
+
+## 已完成的能力
+
+以下“已完成”指代码已有可调用入口和相应验证，不代表全部实验条件下的性能保证。
+
+| 模块 | 当前已落地能力 |
+| --- | --- |
+| 四个单波形页 | FDIDM、OFDM、OTFS、AFDM 的收发与图表；统一实验类型入口，区分实时、研究和动态实验；保留各自专用参数 |
+| FDIDM 仿真自适应 | 依据 CSI 快照做预测 SER 粗细搜索，以收益门限、推荐稳定性和冷却时间控制 α/β 更新；实际硬判结果单独记录 |
+| 三波形比较 | OFDM / OTFS / AFDM 实时配对比较、自动扫描和动态研究；FDIDM 保留独立研究路径，不参与该三波形排名 |
+| 共享动态 NTN | 五个软件页接入同一引擎；支持 NTN-TDLA100-200、NTN-TDLC5-200、NTN-TDLC5-1200，以及配置冻结、完整轨迹导入与跨页重放 |
+| 动态接收研究 | 共同静态训练、跟踪 CSI 和理想 CSI 参考；完整 LMMSE、实用结构及同预算波形域接收；记录接收条件与开销 |
+| 演进分析 | 过境阶段与动态压力场景、BER/SER 切换、窗口回看、阶段计数和独立轨迹汇总；JSON/CSV 保留原始统计 |
+| USRP 硬件入口 | 面向 B210 的配置、收发、恢复文本、CRC、链路诊断与日志；FDIDM 有限库选择及 A-B-B-A 验证流程 |
+| 任务生命周期 | 后台计算、安全停止和导航保护；停止失败时保留线程或设备引用，阻止不安全重启与释放 |
+| AI 辅助与工程验证 | 基于当前页面/实验快照解释图表和日志；具备数值、服务、硬件抽象及 Qt 测试，CI 配置包含无头 GUI 检查 |
+
+### 动态比较的实验约束
+
+共享动态实验对不同波形使用同一物理轨迹、采样时刻、信息比特、训练和噪声口径，并匹配完整帧发送能量。噪声由发送能量和信息比特对应的 Eb/N0 定义；接收路径损耗不会被重新定标噪声抵消。
+
+实际传播包含连续相位的时变复增益与分数时延。信道轮廓在一次实验中保持不变，过境阶段通过参数连续演进产生。轨迹保存模型版本、生成配置和完整紧凑系数，可重建任意物理采样时刻；导出不只保存随机种子。
+
+BER/SER 来自真实比特和符号硬判；零错误仍为 0。统计先累加错误数、总数和 EVM 能量，再计算指标。多波形仅发布所有分支齐全的窗口；独立轨迹汇总不混入取消后的半条轨迹。主图的中位趋势虚线仅辅助阅读，原始窗口和导出计数不变。
+
+跟踪 CSI 使用已接收的共同训练，不读取瞬时信道真值；当前缓冲完整帧后解码，并记录训练占比和整帧解码等待，不能视为零延迟的在线跟踪。
+
+不同接收模式有不同解释：完整 LMMSE 用作共同参考；实用结构包含不同检测预算；同预算波形域接收匹配每行保留的估计系数数量和迭代次数，但不意味着全部 CSI/变换构造开销或实际耗时相同。曲线接近、阶段交叉和不同排序都是允许出现的实验结果。
+
+### FDIDM 的两条自适应路径
+
+- **软件仿真**侧研究 α/β 与预测 SER、实际硬判性能的关系，保留参数轨迹和自适应过程。
+- **硬件验证**侧用接收机相关 GMI 对有限波形库评分，以计入数据、保护、训练、控制的总计费样本数归一化，结合不确定性和切换代价选择候选，再通过 A-B-B-A 链路验证。GMI 评分不等于实测净吞吐率；候选能否接受仍取决于当次链路证据，EVM、SER、CRC 和恢复数据供核对。
+
+这两条路径的目标、可用 CSI 和证据条件不同，应分别解读。相关数学与硬件入口见 [gmi/](waveform_sim/gmi/) 和[有限库示例脚本](scripts/reproduce_gmi_paper_example.py)。
+
+## 工程价值与创新探索
+
+平台的主要设计探索，是把波形研究中的控制变量、接收开销和验证证据落实为可运行、可检查的工程约束。
+
+1. **将信道轨迹作为可保存、可共享的实验资产。** 单波形研究与多波形比较可重放相同物理过程，减少因各自抽取随机信道导致的解释偏差。
+2. **将公平比较落实到收发链路。** 共同资源、训练、发送能量、噪声和接收预算进入实际计算与导出，支持复查“优势来自哪里”。
+3. **将优化决策与结果证据分开记录。** α/β 推荐、预测 SER、GMI 评分及实测错误计数各有归属，有助于定位预测收益没有转化为链路收益的原因。
+4. **将演进位置、接收诊断与结果分析对齐。** 同一窗口的 CSI、预算、误码和阶段信息可一起检查，AI 辅助也读取对应实验上下文。
+5. **将研究脚本组织成可交互的原型工具。** 无硬件时可进行模型与算法研究；具备设备后有独立验证入口，模块化数值核心和测试也便于后续方法接入。
+
+这些设计服务于复现实验、教学展示、接收机开发与原型验证。具体性能提升需要在明确的信道、训练、预算和样本条件下给出证据，工程设计特点本身不构成学术首创或普遍性能优越性的结论。
+
+## 建设状态与待优化方向
+
+当前阶段已具备软件研究和硬件原型入口，仍有部分环节没有形成统一、完整的工程闭环。
+
+| 方向 | 当前状态 | 接下来的重点 |
+| --- | --- | --- |
+| UI 结构与引导 | 已有实验分区、共享配置摘要和窗口回看；新一轮视觉/结构方案尚待确认 | 先评审示意图，再实施；减少同屏内容和重复说明，保留既有仿真配色 |
+| 统一实验归档 | 有 JSON/CSV、日志、ExperimentService 和部分自动记录入口 | 统一各 GUI 的 run_id、配置、原始统计、图和报告归档，减少手工整理 |
+| 计算效率 | 数值流程可运行，部分高维信道/均衡和多轨迹研究计算较重 | 建立性能基线，分析矩阵构造、求解、缓存与刷新开销，再按瓶颈优化 |
+| 硬件验证矩阵 | 有 B210 收发、诊断、自适应与验证脚本 | 按频段、增益、端口、同步和场景重复测试，系统管理设备释放与失败证据；其他设备需适配 |
+| 接收与统计研究 | 已有多类 CSI/检测器、同预算比较及轨迹聚类统计 | 扩大种子和场景覆盖，研究导频/跟踪预算与收益，分别评估误差和复杂度 |
+| 开发与交付体验 | 有依赖声明、命令行工具和 CI | 完善安装诊断、跨平台环境验证、打包与使用文档，降低复现实验成本 |
+
+以上是后续建设方向，不代表这些改进已经完成，也不限定为一次迭代全部实现。
+
+### 当前能力边界
+
+- **信道是参数化 SISO 研究模型。** 固定 NTN PDP、有限正弦和衰落及有限长分数时延 FIR 存在建模与数值近似；目前不包含完整轨道星历、波束/天线、MIMO 或完整卫星协议栈。
+- **软件信道与真实射频分别验证。** 共享动态 NTN 作用于软件样本，没有注入 USRP 射频链路。硬件能力和算法结论必须结合实际设备、连接方式和测试记录判断。
+- **接收假设必须显式保留。** 软件动态实验假设已知帧定时、延迟支持及发送定标；训练估计有跟踪误差，理想 CSI 是参考。现有硬件同步/FEC/CSI 模块不等同于完整标准一致性验证。
+- **物理时间、计算时间和功率单位不同。** 默认过境是压缩的参数化示例；CPU 运行耗时不是卫星过境时间，归一化基带功率不是瓦特或 dBm。
+- **各独立研究页不能直接拼成统一排名。** 旧实时链路和独立 NTN 研究的资源、导频、前缀及接收机不同；横向比较应使用匹配条件的共同实验入口。
+- **AI 提供辅助解释。** 它依赖发送时可获得的配置、图表和日志，不能代替收发验证、CRC 核对或统计分析，也不会代用户连接设备或启动实验。
+
+## 快速启动
+
+推荐使用 Python 3.11；项目声明支持 Python 3.10 及以上版本。仓库根目录下执行：
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 python -m waveform_sim.main
 ```
 
-Linux / macOS 可在创建环境后用 `source .venv/bin/activate` 激活，再执行相同的安装和启动命令。依赖版本见 [requirements.txt](requirements.txt) 和 [pyproject.toml](pyproject.toml)。后文的 `python` 均指所选环境中的解释器。
+Linux/macOS 使用 `source .venv/bin/activate` 激活。完整配置见[安装与使用指南](markdown/PLATFORM_USAGE.md)。
 
-## 页面与使用流程
+- **只做仿真**：安装 Python 依赖即可，从首页进入仿真工作区，选择波形和实验类型后手动启动。
+- **做硬件验证**：另需 GNU Radio、UHD、设备镜像与可用 USRP；参考 [environment.yml](environment.yml) 及指南中的硬件环境章节。
+- **使用 AI 助手**：可选配置兼容聊天 API；`Ctrl+J` 打开。API 地址、模型和凭据配置见[AI 配置说明](markdown/PLATFORM_USAGE.md#管理员配置)，密钥不要写入源码或实验日志。
 
-启动后从首页选择“仿真”或“硬件验证”，再在工作区内选择页面。页面首次访问时加载；先配置参数，再手动启动任务。
-
-| 工作区 / 页面 | 主要能力 |
-| --- | --- |
-| 仿真 / FDIDM 软波形 | α/β 参数、理论 SER 搜索、预测式自适应、性能面、星座与频谱、参数轨迹和时变信道观察 |
-| 仿真 / OFDM | 实时星地链路；Eb/N0、残余 CFO、子载波间隔、时延缩放等性能研究；JSON 导出 |
-| 仿真 / OTFS | 实时星地链路与 DD 能量显示；增加多普勒扩展、时隙数等研究维度；JSON 导出 |
-| 仿真 / AFDM | 实时星地链路、c1/c2、CPP/CP 和有效 DAFT 信道；参数扫描与 JSON 导出 |
-| 仿真 / 波形对比 | OFDM / OTFS / AFDM 实时配对比较与 Monte-Carlo 自动扫描；统一资源、载荷、物理信道和噪声；JSON 导出 |
-| 硬件 / FDIDM 自适应验证 | GMI 有限波形库选择、A-B-B-A 真链路验证、α/β 性能面、链路诊断、观测窗口及日志导出 |
-| 硬件 / 三波形链路测评 | 分别选择 OFDM / OTFS / AFDM，连接 USRP、发送文本、查看恢复文本、CRC、误码指标及图表 |
-
-顶部可返回首页或切换工作区；`Alt+Home` 返回首页，`Ctrl+Q` 退出。离开功能页会先停止任务，再保留参数和最近结果；任务尚未退出或停止失败时，保留任务 / 设备引用并阻止离页、退出或重复启动，待停止完成后重试。硬件连接成功释放后，返回页面需重新连接并启动。
-
-### 单波形实验导航
-
-四个单波形页使用顶部“实验类型”同时切换参数和图表，不再分别选择左右两套实验页签。
-
-- **实时链路实验**：左侧集中显示“星地场景”和“波形与接收”，两组共同控制本次链路。顶部始终显示信道和接收机。
-- **参数扫描实验**：左侧只显示扫描变量、范围、帧数及导出；场景和收发基准沿用实时设置，可点击“编辑共享场景与收发设置”返回修改。运行/已有结果显示冻结配置，编辑草稿只影响下次运行。
-- **动态 NTN 过境**：使用该实验自己的共享动态参数和结果，切换实验时先停止旧任务。
-
-FDIDM对应“软波形实时实验 / 自适应与理论研究 / 动态 NTN 过境”，保留α/β、自适应和理论曲线；其旧实时后端支持参数热更新，与三页冻结配置分别标注。
-
-### FDIDM 的两种自适应路径
-
-**仿真侧**依据 CSI 快照进行预测 SER 粗细搜索，结合收益门限、连续推荐稳定性和冷却时间更新 α/β。可选择固定信道、动态块衰落、帧内快时变和连续多普勒，观察参数与性能随时间的变化。
-
-**硬件侧**使用接收机相关 GMI 对有限波形库评分。库预算可选 4 / 16 / 36，接收机可选对角 K=0 或完整匹配对照，并提供快速、标准、保守鲁棒等级。GMI 按包含数据、保护、训练和控制开销的共同资源归一化，单位为 **nats / charged sample**；选择考虑不确定性和切换代价。默认关闭自适应，启用后，满足门限的候选进入 A-B-B-A 非回归验证。GMI 负责选择，EVM / SER / CRC 提供实际链路证据；候选得分提高本身不等于实测改善。完整匹配对照用于验证该模型下 GMI 对 α/β 的不变性。
-
-### 共享动态 NTN 过境仿真
-
-四个单波形页通过“实验类型 → 动态 NTN 过境”进入；比较页提供“动态 NTN 三波形对比”子页：FDIDM / OFDM / OTFS / AFDM 分别运行当前波形，波形对比页同时运行 OFDM、OTFS、AFDM。它们共用独立的动态信道引擎，保留原有实时仿真、性能研究与扫描入口；硬件页不使用此软件信道。
-
-1. 进入动态子页，选择固定 NTN profile、过境物理时长、种子和参数演进。支持 NTN-TDLA100-200、NTN-TDLC5-200、NTN-TDLC5-1200。
-2. 选择“实际链路”或“大尺度补偿”模式，设置 Eb/N0、独立轨迹重复次数、窗口与共同资源。两种模式的结果分别解读；默认时间是压缩的参数化演进示例，不代表真实卫星轨道周期。
-3. 启动后查看以 `Satellite Pass Progress (%)` 为横轴的实际硬判 SER，以及 BER、EVM、Tx/Rx 基带功率和原始错误计数。阶段标记为 Approaching / Closest Approach / Receding。信道选项卡可查看 Doppler、损耗、功率、各径幅度和时延-时间图。
-4. 完成或停止后导出 JSON / CSV，在其他软件页导入该文件可重放同一完整轨迹。导入保留原 Fs 和物理演进配置，修改波形资源不会重新抽取信道。多波形任务仅发布三个分支都完成的窗口；取消保留此前完整窗口。
-
-配置在启动时冻结，物理时间按样本推进，与电脑运行耗时无关。相同时间的路径复增益由完整轨迹系数确定，查询与页面访问顺序不会推进或改变信道。比较分支共用信息数据、训练、噪声样本和完整帧能量；噪声按发送能量与信息比特的 Eb/N0 标定，不随接收路径损耗重设。
-
-原过境模式默认采用共同训练估计与完整 LMMSE，假设已知帧定时、延迟支持和发送定标；理想 CSI 为单独标注的参考。FDIDM 使用实际 α/β 变换，动态自适应依据历史训练估计搜索，并将推荐/应用事件与实际 SER 分开记录。实际 SER 来自 QAM 硬判，零错误仍保存为 0。重复统计以独立完整轨迹为单位；单条轨迹或零错误不提供退化的 bootstrap 区间。
-
-比较页的动态子页默认进入**低→中→高动态 BER 固定训练压力研究**，保留原过境预设。新场景固定 NTN-A100 的原始时延/PDP，逐渐增大残余 CFO 和 Doppler 扩展，采用大尺度补偿来隔离抗时变表现。默认研究使用 M64/T12、Fs960kHz、CP8、3 个共同导频和 Eb/N0=24dB，子载波间隔仍为15kHz；每帧有更长的物理时间跨度，能在标准 1200Hz NTN 扩展范围内观察帧内时变压力。另有 M256/T4、Fs3.84MHz 的短多径可分辨研究预设。默认研究为31窗口、8条独立轨迹，每窗口每轨迹4帧；计算量较大，可减少独立轨迹数。固定3导频是受控接收资源压力，结果不能解读为充分训练条件下的理论上限。
-
-压力研究默认采用3个交织共同训练块，先从收到的导频估计频率中心，再用 CE-BEM 正则化估计数据块时变 CSI；整帧缓冲至尾导频到达后解码，训练/CP/保护能量全部计入 Eb/N0。三个波形都在各自符号域使用每行最大估计系数 K9、8次 PCG-LMMSE 预算；固定 AFDM c1=3/(2M)、c2=sqrt(2)/(2M)。支持选择共同完整 LMMSE、原实用接收结构和理想 CSI 对照。相同检测预算不代表完整 CSI/变换构造开销或实际耗时相等。主图保留原始窗口实线，并叠加5窗口中位趋势虚线；趋势线只改善阅读，不改变导出计数或统计结果。
-
-主图可切换 BER/SER 和单轨迹/独立轨迹汇总。汇总仅纳入完整独立轨迹，按同一演进窗口的原始计数累加，95%区间按独立轨迹聚类重采样；取消不混入半条轨迹。JSON 保留原始窗口、逐帧导频/接收诊断及 progress_summary，CSV 增加 progress 记录。曲线不加偏移、不强制平滑或固定排名，阶段排序可以交叉；参见[重设计方案](markdown/dynamic_ntn_comparison/ber_stress_redesign.md)。
-
-模型使用固定 NTN PDP、有限正弦和相关衰落、精确的变频相位积分及 9 抽头分数时延 FIR。JSON 保存完整生成系数、算法版本、曲线与 FIR，可重建任意采样时刻；CSV 的 trajectory 记录同样包含精确重放描述，window 记录提供常规统计列。显示轨迹和绘图可降采样，完整窗口统计不会丢弃。功率为归一化基带量，不是瓦特或 dBm；该模型不包含轨道星历、标准同步协议或完整射频链路预算。
-
-图内底色和标签标明“接近 / 最近接近 / 远离”，最近接近参考线由配置的径向投影过零点推导；没有过零点时不强画50%参考。该模型没有星历，参考线不代表真实卫星过顶。完成后可选择轨迹、Eb/N0和窗口回看，游标、指标、信道图和AI上下文同步；分阶段页按实际帧中心归类累计，未覆盖的阶段显示“—”。
-
-保留的原过境预设包括低动态基准、高动态共同训练、高动态理想CSI结构参考。高动态使用TDLC5-1200、M64、T7、Fs192kHz、spread=200→1200→200Hz，最大fd/子载波间隔=.4。该原过境预设的低动态基准仅.0033，三条曲线接近有物理原因。共同训练在快变信道下可能出现跟踪误码平台；理想CSI参考用于区分该瓶颈。另可选择“实用接收结构”：OFDM单抽头、OTFS/AFDM两次PCG；其差异包含检测预算，不能单独归因于波形。不预设哪种波形一定优胜。
-
-架构与执行清单见 [动态 NTN SPEC](markdown/dynamic_ntn_comparison/spec.md)，具体改动、历史验收记录和当前模型限制见 [开发报告](markdown/dynamic_ntn_comparison/development_report.md)。
-
-### 结果的适用范围
-
-OFDM / OTFS / AFDM 独立研究页采用 NTN 时延功率轮廓与简化多径、多普勒模型，并提供训练或导频估计与理想 CSI 参考。三页的训练、前缀和接收机预算有所不同，曲线不能直接拼成同资源排名。
-
-波形对比页使用独立的共同资源模型：实时比较默认理想 CSI，自动扫描默认共同导频估计 CSI，两者的默认检测器均为完整 LMMSE。“实际接收方案对照”使用不同检测器与计算预算，结果不能仅归因于波形。AFDM 可调整 c1/c2；FDIDM 在独立软波形页研究，不纳入三波形统一排名。
-
-研究与对比结果保留真实误码计数，零误码仍为 0。独立研究页采用 95% Wilson 比特计数区间；波形对比页采用 95% 帧聚类 bootstrap 区间，零误码另用保守帧错误率上界标记。实时对比以压缩统计保留全部累计样本，成对差值重采样保持同帧对应关系。结果受信道、种子、帧数、同步与接收机假设限制，不保证某种波形普遍占优，也不代表完整标准一致性测试或星地链路预算。
-
-## 可选：Windows USRP 硬件环境
-
-[environment.yml](environment.yml) 提供 Python 3.11、GNU Radio 3.10、GNU Radio UHD、UHD 4.x 和 Qt 等依赖：
-
-```powershell
-conda env create -f environment.yml
-conda activate waveform-demo-platform
-python scripts/check_environment.py
-python scripts/check_usrp.py
-python -m waveform_sim.main
-```
-
-硬件验证需在同一运行环境中具备可导入的 `gnuradio` / `gnuradio.uhd`、匹配的 UHD 驱动与设备镜像，以及可被 UHD 发现的设备。检查脚本报告 `PASS` / `WARN`；纯仿真环境缺少硬件组件时出现 `WARN` 不影响仿真。
-
-当前专用验证和 RF 端口诊断脚本面向 **USRP B210**。实际测试前应核对自己的设备序列号、TX/RX 通道与天线端口、中心频率、采样率和增益；有线回环需配置适当外部衰减，OTA 需使用合适的天线和发射条件。先连接 / 配置设备，再启动测试；设备可发现不代表链路已完成验证。其他 USRP 型号需单独适配与核验。
-
-## 可选：平台 AI 助手
-
-首页和全部实验页共用右下角 **AI** 悬浮入口，`Ctrl+J` 打开助手。对话窗口可与平台同时操作，切页保留可见对话、草稿和缩放；新问题读取当前页面快照，旧回答保留提问时的来源。
-
-- 快捷入口：日志分析、运行结果图解释、异常原因排查、优化建议、操作指导。
-- 输入：`Enter` 发送，`Shift+Enter` 换行；可复制或保存对话。
-- 缩放：标题栏按钮、`Ctrl+滚轮` 或 `Ctrl++` / `Ctrl+-`，范围 80%–140%；`Ctrl+0` 恢复 100%。
-- 数据来源：当前页图表、参数、运行状态和日志，也可选择历史 `.log` / `.txt`。历史日志支持 UTF-8 / GB18030，文件上限 16 MiB，发送的日志正文最多保留末尾 24,000 个字符。
-
-结果解释会区分实验数据与静态信道轮廓、参考线；尚无实验结果时提示先运行。OFDM / OTFS / AFDM 保留结果生成时的实际运行配置，停止后编辑控件不会改写已有结果的参数。
-
-只有发送问题或点击快捷入口时才会向配置的分析服务提交相关上下文。原始日志作为后台证据，不加入复制或保存的对话。助手提供解释与建议，不代替用户连接设备、启动实验或修改参数。同一时间只保留一个在途请求；取消会忽略晚返回的结果，已发出的服务端请求可能继续处理，须等其结束后才能再次发送。
-
-### 管理员配置
-
-助手通过 [ai_config.py](waveform_sim/service/ai_config.py) 加载后台配置，调用 DeepSeek 兼容的聊天接口。环境变量优先于本地保存值：
-
-| 环境变量 | 用途 / 默认值 |
-| --- | --- |
-| `DEEPSEEK_API_KEY` | 管理员注入的 API 凭据；必需，无内置密钥 |
-| `DEEPSEEK_BASE_URL` | API 基础地址；默认 `https://api.deepseek.com` |
-| `DEEPSEEK_MODEL` | 模型名称；代码默认 `deepseek-flash`，应按服务端实际可用模型配置 |
-
-Windows 本地部署也可调用 `save_ai_config()`，将配置以当前 Windows 用户绑定的 DPAPI 数据保存到 `%LOCALAPPDATA%\WaveformDemonstrationPlatform\ai-config.dpapi`。请在运行平台的同一 Windows 用户下执行。先运行 `python` 进入交互式解释器，再执行以下代码；密钥以隐藏方式输入，不写进命令文本：
-
-```python
-from getpass import getpass
-from waveform_sim.service.ai_config import (
-    DEFAULT_AI_BASE_URL, DEFAULT_AI_MODEL, save_ai_config,
-)
-from waveform_sim.service.ai_log_analyzer import DeepSeekConfig
-
-base_url = input("API base URL: ").strip() or DEFAULT_AI_BASE_URL
-model = input("Model: ").strip() or DEFAULT_AI_MODEL
-save_ai_config(DeepSeekConfig(base_url, model, getpass("API Key: ")))
-```
-
-环境变量方式可用于管理员管理的运行环境和 CI，也适用于不使用 Windows DPAPI 的部署。源码不读取 `.env` 文件；变量须由启动平台的进程继承。共享部署应由服务端保管密钥，向客户端提供受控接口。不要把实际密钥提交到仓库或写入实验日志。
-
-API 地址需直接指向最终服务地址；平台拒绝自动重定向，避免把凭据转发到其他地址。成功响应正文上限为 2 MiB，超限会提示缩短模型输出后重试。
-
-## 命令行工具
-
-以下工具在仓库根目录运行；带参数的脚本可用 `--help` 查看完整选项。
-
-| 命令 | 用途与输出 |
-| --- | --- |
-| `python scripts/check_environment.py` | Python / Qt / GNU Radio / UHD 环境与 USRP 探测 |
-| `python scripts/check_usrp.py` | 通过 UHD 枚举设备 |
-| `python scripts/run_self_test.py` | 无显示、无射频的 FDIDM 出帧与实验记录自检；临时产物在退出后清理 |
-| `python scripts/study_ofdm_ntn.py --frames 40 --seed 42` | OFDM 研究；默认 `output/ofdm-ntn-study.json` |
-| `python scripts/study_otfs_ntn.py --frames 40 --seed 42` | OTFS 研究；默认 `output/otfs-ntn-study.json` |
-| `python scripts/study_afdm_ntn.py --frames 20 --seed 42` | AFDM 研究；默认 `output/afdm-ntn-study.json` |
-| `python scripts/reproduce_gmi_paper_example.py --json artifacts/gmi-paper-example.json` | GMI 有限库数值示例与图；默认图为 `artifacts/gmi_paper_example.png`，`--no-figure` 只计算数值 |
-| `python scripts/validate_alpha_beta_adaptation.py --output output/alpha-beta-validation.json` | 离线校验预测 SER 优化器；用于诊断与回归，硬件在线切换由 GMI 控制 |
-| `python scripts/validate_gmi_hardware.py --help` | B210 固定 / 对角 GMI / 完整匹配验证；实测需显式提供 `--serial`、`--tx-gain`、`--rx-gain`，默认报告为 `log/gmi_hardware_validation.json` |
-| `python scripts/diagnose_b210_rf_ports.py --help` | B210 RF 端口与增益扫描；实际运行会发射测试音，应显式指定自己的 `--serial` 与增益方案；结果逐条输出 JSON |
-
-三种 NTN 研究脚本均支持 `--output` 自定义 JSON 路径。`--help` 只显示参数；硬件脚本的实际运行需要完成设备与射频链路配置。
-
-## 日志与实验产物
-
-- FDIDM 硬件页的“导出日志”默认保存为 `log/fdidm_debug_时间戳.log`；三波形硬件页同时在“测试日志”中显示运行记录。
-- 三波形硬件页启动测试及各扫描点时自动创建 `runs/<run_id>/`，保存实际配置、事件和轮询采样的接收状态，结束或失败时写入报告。配置包括 AFDM c1/c2、均衡器及射频 / NTN 参数；取得有效接收帧状态后生成 `metrics.csv`。这些数据是轮询快照，并非逐帧完整日志。
-- 独立研究页与波形对比页通过导出按钮保存 JSON，包含运行配置、原始计数和研究结果；保存路径由用户选择。
-- 代码调用 `ExperimentService` 或 `LinkSimulator(auto_start_run=True)` 时，也可在 `runs/<run_id>/` 记录 `config.json`、`events.jsonl`、`metrics.csv`、`figures/`，结束时写入 `report.md`。除上述硬件页外，GUI 各页并非统一自动接入该记录流程。
-- `output/`、`artifacts/`、`runs/` 和运行日志属于本地产物，不作为源码版本内容。
-
-## 测试
-
-安装 `requirements.txt` 后，可运行包含 Qt 界面用例的本地回归测试。Windows PowerShell 无显示模式：
+## 验证与复现
 
 ```powershell
 $env:QT_QPA_PLATFORM = 'offscreen'
 $env:MPLBACKEND = 'Agg'
 python scripts/run_self_test.py
 python -m pytest -q
-python -m compileall waveform_sim
+python -m compileall -q waveform_sim tests scripts
 ```
 
-测试覆盖数值内核、NTN 模型、配对比较、GMI、硬件抽象与接收链路、实验记录、导航及 AI 上下文等；使用模拟对象的硬件测试不能代替 B210 实测。
+最近一次本地完整回归记录为 **2026-11-27、代码基线 `9516c38`：1127 项通过**，compileall 与差异检查通过。该记录不是实时计数；后续变更应重新验证。
 
-[GitHub Actions CI](.github/workflows/ci.yml) 使用 Ubuntu、Python 3.11、`MPLBACKEND=Agg` 和 `QT_QPA_PLATFORM=offscreen`，安装完整 `requirements.txt` 及 Qt 运行库，并在 pytest 前检查 QApplication 与 pyqtgraph 能否无头启动。随后运行完整 pytest 与 compileall；无头 GUI 测试不代替原生窗口视觉检查，也不包含真实射频收发。
+[GitHub Actions](.github/workflows/ci.yml) 使用 Ubuntu/Python 3.11、完整 requirements 与 Qt 运行库，在测试前检查无头 GUI 环境。自动化测试覆盖数值、信道、配对比较、自适应、记录、导航、停止和 AI 上下文；硬件替身测试不代表真实 RF 测量，无头 Qt 测试也不代替原生窗口视觉检查。
 
-2026-11-27 同步前本地验证：使用仓库 `.venv` 运行完整 pytest，**1127 项通过**；`compileall`（waveform_sim / tests / scripts）与 `git diff --check` 通过。本次没有连接 USRP。
+实验复现应保留配置、版本、种子/完整轨迹、接收口径、计数和运行状态。`output/`、`artifacts/`、`runs/` 及日志是本地产物，不作为源码内容提交；各入口的自动记录范围见[实验产物说明](markdown/PLATFORM_USAGE.md#日志与实验产物)。
 
-## 目录与技术参考
+## 代码与技术文档导航
 
 ```text
 waveform_sim/
-  main.py          # 桌面入口：python -m waveform_sim.main
-  core/            # 配置、调制、变换、指标和统一链路引擎
-  simulation/      # FDIDM 自适应、NTN 研究、共同资源比较后端
-  gmi/             # 资源契约、有限库、接收机相关评分与选择
-  hardware/        # USRP 收发、同步、FEC、CSI、自适应及证据统计
-  service/         # 实验记录、事件日志、AI 配置与分析服务
-  diagnostics/     # 环境检查、快照和报告导出
-  ui/              # 首页、工作区、实验页与全局 AI 助手
-scripts/           # 可重复运行的研究、诊断与验证入口
-tests/             # 数值、服务、硬件抽象和 Qt 回归测试
-markdown/          # NTN 模型分析与波形对比技术说明
-.github/workflows/ # 核心 CI
+  ui/            桌面交互、任务导航、图表与实验上下文
+  core/          配置、调制、变换、指标与兼容链路接口
+  simulation/    独立波形、共享动态信道、接收研究和统计
+  gmi/           接收机相关 GMI、资源契约、有限库与选择
+  hardware/      USRP 收发、同步、FEC、CSI、自适应与证据
+  service/       实验记录、事件、AI 配置与分析服务
+  diagnostics/   环境、快照和报告辅助
+scripts/         研究、诊断、自检及硬件验证命令行入口
+tests/           数值、服务、硬件抽象与 Qt 回归
+markdown/        模型说明、实验契约、设计与验收记录
 ```
 
-OFDM / OTFS / AFDM 的实时线程复用 [ntn_workers.py](waveform_sim/ui/ntn_workers.py)，通用控件和绘图辅助复用 [base_waveform_tab.py](waveform_sim/ui/base_waveform_tab.py)；各波形物理模型仍由独立的 `simulation/` 模块实现。
+| 阅读目的 | 文档 |
+| --- | --- |
+| 安装、操作、参数、AI 和导出 | [平台使用指南](markdown/PLATFORM_USAGE.md) |
+| 理解动态引擎范围与设计 | [SPEC](markdown/dynamic_ntn_comparison/spec.md) · [技术方案](markdown/dynamic_ntn_comparison/plan.md) |
+| 复查动态压力与接收实验 | [BER 压力研究](markdown/dynamic_ntn_comparison/ber_stress_redesign.md) · [开发与验收记录](markdown/dynamic_ntn_comparison/development_report.md) |
+| 研究单波形 NTN 模型 | [OFDM](markdown/OFDM_NTN_ANALYSIS.md) · [OTFS](markdown/OTFS_NTN_ANALYSIS.md) · [AFDM](markdown/AFDM_NTN_ANALYSIS.md) |
+| 核对原比较模型及统计契约 | [波形对比审计](markdown/WAVEFORM_COMPARE_AUDIT.md) |
 
-- [OFDM 星地链路分析](markdown/OFDM_NTN_ANALYSIS.md)
-- [OTFS 星地链路分析](markdown/OTFS_NTN_ANALYSIS.md)
-- [AFDM 星地链路分析](markdown/AFDM_NTN_ANALYSIS.md)
-- [波形对比模型、比较契约与审计](markdown/WAVEFORM_COMPARE_AUDIT.md)
+历史方案和测试报告按其日期、配置及代码阶段解读；当前能力以实际实现和对应验证为准。
