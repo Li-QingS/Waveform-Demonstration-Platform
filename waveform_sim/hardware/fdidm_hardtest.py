@@ -4185,6 +4185,12 @@ class _LegacyFDIDMHardwareTest(FECMixin, FDIDMAdaptiveMixin):
         if self._running:
             self._debug("WARN", "start() called but already running; ignored")
             return
+        if self._status in {"stopping", "stop_failed"}:
+            raise RuntimeError("上一次 FDIDM 停止尚未完成，请先重试停止")
+        if self._monitor_thread is not None:
+            if self._monitor_thread.is_alive():
+                raise RuntimeError("上一次 FDIDM 监控线程尚未退出，不能重新启动")
+            self._monitor_thread = None
         if self._needs_top_block_rebuild:
             self._debug("INFO", "start(): applying queued top_block rebuild before launch")
             try:
@@ -4246,9 +4252,10 @@ class _LegacyFDIDMHardwareTest(FECMixin, FDIDMAdaptiveMixin):
 
     def stop(self):
         monitor_alive = self._monitor_thread is not None and self._monitor_thread.is_alive()
-        if not self._running and not monitor_alive:
+        if not self._running and not monitor_alive and self._status not in {"stopping", "stop_failed"}:
             self._debug("INFO", "stop() called but not running; ignored")
             return
+        self._status = "stopping"
         self._debug("INFO",
                     f"stop(): tearing down, frames_processed={self._frames_processed}, "
                     f"frames_decode_ok={self._frames_decode_ok}, rx_samples_seen={self._rx_samples_seen}")
@@ -4262,6 +4269,9 @@ class _LegacyFDIDMHardwareTest(FECMixin, FDIDMAdaptiveMixin):
             self._monitor_thread.join(timeout=3.0)
             if self._monitor_thread.is_alive():
                 self._debug("WARN", "stop(): monitor thread did not exit within 3 s")
+                # The monitor can still access the RX sink. Keep every handle
+                # until it has exited, and let the UI block release/restart.
+                raise TimeoutError("FDIDM 监控线程未在 3 秒内退出，请稍后重试停止")
             self._monitor_thread = None
         # Stop the transmitter first so nothing is radiated while the receive
         # graph is being torn down.
@@ -4276,7 +4286,11 @@ class _LegacyFDIDMHardwareTest(FECMixin, FDIDMAdaptiveMixin):
                 graph.stop()
                 graph.wait()
             except Exception as e:
-                self._debug("WARN", f"{graph_name} top_block stop error: {type(e).__name__}: {e}")
+                self._status = "stop_failed"
+                self._debug("ERROR", f"{graph_name} top_block stop error: {type(e).__name__}: {e}")
+                # In particular, never tear RX down while TX shutdown failed.
+                # Keep graph references and the busy flag for an explicit retry.
+                raise RuntimeError(f"FDIDM {graph_name} 停止失败，请重试停止：{e}") from e
         # Give UHD a moment to actually release the USB endpoint before any restart.
         time.sleep(0.25)
         self._running = False
@@ -4284,8 +4298,13 @@ class _LegacyFDIDMHardwareTest(FECMixin, FDIDMAdaptiveMixin):
         self._debug("INFO", "stop(): backend stopped cleanly")
 
     def wait(self, timeout: Optional[float] = 2.0):
-        if self._monitor_thread is not None and self._monitor_thread.is_alive():
-            self._monitor_thread.join(timeout=timeout)
+        monitor_thread = self._monitor_thread
+        if monitor_thread is not None:
+            if monitor_thread.is_alive():
+                monitor_thread.join(timeout=timeout)
+            if monitor_thread.is_alive():
+                raise TimeoutError("FDIDM 监控线程仍未退出，请稍后重试停止")
+            self._monitor_thread = None
 
     def _read_rx_probe_window(self, desired_len: int) -> tuple[np.ndarray, int, int, int]:
         """Read the latest contiguous RX window.
