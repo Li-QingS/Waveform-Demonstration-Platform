@@ -8,7 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PyQt5")
 
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
-from PyQt5.QtGui import QFont, QMouseEvent, QWheelEvent
+from PyQt5.QtGui import QFont, QFontMetricsF, QMouseEvent, QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QFileDialog, QTextBrowser, QWidget
 
@@ -704,6 +704,17 @@ def test_dialog_scoped_typography_zoom_reflows_all_bubbles_and_keeps_draft(monke
     assert dialog.ui_scale_percent == 100
 
 
+def test_pending_zoom_scroll_restore_is_cancelled_when_dialog_is_deleted(monkeypatch):
+    dialog = _dialog()
+    restored = []
+    monkeypatch.setattr(dialog, "_restore_chat_scroll", lambda *_: restored.append(True))
+    dialog.set_ui_scale(110)
+    dialog.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    QApplication.processEvents()
+    assert restored == []
+
+
 def test_first_show_and_new_assistant_bubbles_use_dialog_typography_not_app_default(monkeypatch):
     """Markdown must inherit the assistant font before its first parse, without requiring a zoom toggle."""
     _install_chat(monkeypatch, responses=lambda *_args, **_kwargs: "# 标题\n\n**结论** 与 `code`")
@@ -730,9 +741,12 @@ def test_first_show_and_new_assistant_bubbles_use_dialog_typography_not_app_defa
         app.setFont(original_font)
 
 
-def test_markdown_inline_and_fenced_code_scale_with_assistant_typography(monkeypatch):
+@pytest.mark.parametrize("code_block", [
+    "```text\ncode_value\n```", "```\ncode_value\n```", "    code_value",
+])
+def test_markdown_inline_and_fenced_code_scale_with_assistant_typography(monkeypatch, code_block):
     """Markdown parser-created code fragments must not stay at a fixed Courier point size."""
-    response = "正文 `inline_code`。\n\n```text\ncode_value\n```"
+    response = "# 标题\n\n正文 **强调** `inline_code`。\n\n" + code_block
     _install_chat(monkeypatch, responses=lambda *_args, **_kwargs: response)
     dialog = _dialog()
     dialog.show()
@@ -756,8 +770,14 @@ def test_markdown_inline_and_fenced_code_scale_with_assistant_typography(monkeyp
     inline_before = fragment_font("inline_code")
     fenced_before = fragment_font("code_value")
     assert normal_before.fixedPitch() is False
+    assert fragment_font("标题").fixedPitch() is False
+    assert fragment_font("强调").bold() is True
+    assert fragment_font("强调").fixedPitch() is False
     assert inline_before.fixedPitch() is True
     assert fenced_before.fixedPitch() is True
+    for font in (inline_before, fenced_before):
+        metrics = QFontMetricsF(font)
+        assert metrics.horizontalAdvance("iiii") == pytest.approx(metrics.horizontalAdvance("WWWW"))
     dialog.set_ui_scale(120)
     _process_events(100)
     normal_after = fragment_font("正文")

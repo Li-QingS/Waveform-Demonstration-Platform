@@ -122,9 +122,19 @@ def test_research_status_rows_reflow_at_actual_dialog_width(plots):
             sizes["line_spacing"] = table.fontMetrics().lineSpacing()
             dialog.resize(520, 460)
             QTest.qWait(20)
+            sizes["narrow_column"] = table.columnWidth(1)
+            # The real CJK status can fit on one line when Linux substitutes
+            # a narrower font. Exercise wrapping with measured Latin words.
+            sample = "Doppler 52036 Hz; "
+            while table.fontMetrics().horizontalAdvance(sample) <= sizes["narrow_column"] + 20:
+                sample += "Doppler 52036 Hz; "
+            table.item(1, 1).setText(sample)
+            sizes["text_width"] = table.fontMetrics().horizontalAdvance(sample)
+            QTest.qWait(20)
             sizes["narrow_doppler_row"] = table.rowHeight(1)
             dialog.resize(1100, 460)
             QTest.qWait(20)
+            sizes["wide_column"] = table.columnWidth(1)
             sizes["wide_doppler_row"] = table.rowHeight(1)
         finally:
             dialog.reject()
@@ -132,4 +142,5 @@ def test_research_status_rows_reflow_at_actual_dialog_width(plots):
     QTimer.singleShot(0, inspect_rows)
     plots.link_detail_button.click()
     assert sizes["first_row"] <= 2 * sizes["line_spacing"] + 8
+    assert sizes["narrow_column"] < sizes["text_width"] < sizes["wide_column"] - 20
     assert sizes["wide_doppler_row"] < sizes["narrow_doppler_row"]

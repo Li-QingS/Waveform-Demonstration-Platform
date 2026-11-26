@@ -13,8 +13,8 @@ from typing import Callable
 
 from PyQt5.QtCore import QEvent, QObject, QPointF, QRectF, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import (
-    QColor, QFont, QFontDatabase, QFontMetrics, QLinearGradient, QPainter,
-    QPainterPath, QPen, QRadialGradient, QTextBlockFormat, QTextCharFormat, QTextCursor,
+    QColor, QFont, QFontDatabase, QFontInfo, QFontMetrics, QLinearGradient, QPainter,
+    QPainterPath, QPen, QRadialGradient, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFormat,
 )
 from PyQt5.QtWidgets import (
     QApplication,
@@ -93,21 +93,19 @@ def _format_markdown_document(document, typography: _Typography) -> None:
         block_format.setTopMargin(typography.px(2))
         block_format.setBottomMargin(typography.px(6))
         cursor.setPosition(block.position())
-        cursor.select(QTextCursor.BlockUnderCursor)
         cursor.setBlockFormat(block_format)
         block = block.next()
 
     block = document.begin()
-    monospace_families = {"courier", "courier new", "consolas", "cascadia mono"}
     code_ranges = []
     while block.isValid():
+        is_code_block = block.blockFormat().hasProperty(QTextFormat.BlockCodeLanguage)
         iterator = block.begin()
         while not iterator.atEnd():
             fragment = iterator.fragment()
             char_format = fragment.charFormat()
-            explicit_family = char_format.fontFamily()
-            family = (explicit_family or char_format.font().family() or "").lower()
-            if char_format.fontFixedPitch() or family in monospace_families or explicit_family == "Helvetica":
+            # Qt may resolve its code font to a proportional system fallback.
+            if is_code_block or char_format.hasProperty(QTextFormat.FontFixedPitch):
                 code_ranges.append((fragment.position(), fragment.length(), char_format))
             iterator += 1
         block = block.next()
@@ -115,10 +113,11 @@ def _format_markdown_document(document, typography: _Typography) -> None:
     for position, length, char_format in code_ranges:
         code_format = QTextCharFormat(char_format)
         code_font = char_format.font()
-        code_font.setFamily(char_format.fontFamily() or code_font.family() or "Consolas")
+        code_font.setFixedPitch(True)
+        if not QFontInfo(code_font).fixedPitch():
+            code_font.setFamily("monospace")
         code_font.setPixelSize(typography.px(15))
         code_format.setFont(code_font)
-        code_format.setFontFixedPitch(True)
         cursor.setPosition(position)
         cursor.setPosition(position + length, QTextCursor.KeepAnchor)
         cursor.setCharFormat(code_format)
@@ -507,7 +506,11 @@ class FDIDMAIAnalysisDialog(QDialog):
         self._ui_scale_percent = snapped
         self._typography = _Typography(percent=snapped, dpi_scale=self._typography.dpi_scale)
         self._apply_ui_scale(preserve_scroll=True)
-        QTimer.singleShot(0, lambda: self._restore_chat_scroll(ratio, was_at_bottom))
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda: self._restore_chat_scroll(ratio, was_at_bottom))
+        timer.timeout.connect(timer.deleteLater)
+        timer.start(0)
 
     def _apply_ui_scale(self, preserve_scroll: bool = False) -> None:
         t = self._typography
